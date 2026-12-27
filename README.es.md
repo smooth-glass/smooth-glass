@@ -20,11 +20,28 @@ Sustituye la barra de tareas, el menú Inicio, Alt+Tab y los ajustes rápidos. E
 
 ## Qué cambia respecto a Smooth
 
+Las animaciones son recreaciones dibujadas para esta página, con datos inventados.
+
 - **Cristal que curva la luz.** El borde curva lo que hay detrás según la ley de Snell y separa sus colores.
+
+  ![Un rayo de luz entra en el cristal; el rojo, el verde y el azul se curvan cada uno a su manera](docs/images/bend.gif)
+
 - **Sin gris.** El cristal es transparente y toma los colores de la pantalla. El difuminado y el tinte se regulan en *Ajustes → Apariencia*.
+
+  ![Una ventana clara pasa por detrás de la barra; el cristal se aclara y su texto se oscurece](docs/images/clear.gif)
+
 - **Gotas de cristal** en deslizadores e interruptores, y un rebote elástico al abrir los paneles.
+
+  ![Se arrastra el deslizador del difuminado y su mando se vuelve una gota de cristal transparente](docs/images/drops.gif)
+
 - **Fondo en tiempo real** y **cristal alrededor de las ventanas**, los dos en pruebas y apagados de serie.
+
+  ![Una ventana se mueve detrás de los ajustes rápidos y se ve a través del cristal](docs/images/live.gif)
+
 - **La barra se aparta** con un botón y flota sobre las ventanas maximizadas.
+
+  ![Un clic en el botón de la esquina aparta la barra y otro la devuelve](docs/images/aside.gif)
+
 - **Luz nocturna con un clic**, modo de diagnóstico y textos en español de España.
 - **Independiente.** Sus ajustes, sus actualizaciones y su instalación van aparte de los de Smooth.
 

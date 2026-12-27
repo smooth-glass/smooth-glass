@@ -22,14 +22,31 @@ engine, no background service, no account.
 
 ## What is different from Smooth
 
+The animations are recreations drawn for this page, with made-up data.
+
 - **Glass that bends light.** The edge of every island and panel bends what is behind it after Snell's law, with an index of its own for red, green
   and blue, so lines get coloured seams. How much the rim mirrors follows Fresnel.
+
+  ![A ray of light enters glass; red, green and blue each bend by their own amount](docs/images/bend.gif)
+
 - **No grey.** The glass is clear and takes its colours from the screen. *Settings → Appearance* has a slider for the blur and one for a tint. Glass and
   text turn light or dark after what is behind them.
+
+  ![A light window slides behind the bar; the glass turns light and its text dark](docs/images/clear.gif)
+
 - **Drops.** What you hold of a slider or a switch becomes a drop of clear glass, and an island gives a little when it opens.
+
+  ![The blur slider is dragged; its bead becomes a drop of clear glass](docs/images/drops.gif)
+
 - **What moves behind the glass**, on trial and off at first: windows behind the bar and the panels are seen through the glass as they move.
+
+  ![A window moves behind quick settings and is seen through the glass](docs/images/live.gif)
+
 - **Glass around windows**, on trial and off at first: a frame around the window in use. The other program is never touched.
 - **A bar that can step aside.** It floats above maximised windows, and a button puts it away.
+
+  ![A click on the corner button puts the bar away; another brings it back](docs/images/aside.gif)
+
 - **Night light with one click**, a **diagnostics mode**, and the Spanish of Spain written anew.
 - **On its own.** Its settings, its updates, its shortcut and its entry in *Installed apps* are separate from those of Smooth.
 
@@ -60,6 +77,8 @@ notification, a volume change, a microphone or camera in use, a login code to co
 - player with seeking, timer and focus mode;
 - stash: the last things you copied, and files you dropped on the pill, ready to be dragged out again into any program;
 - to-do list, notifications, calendar. “Dentist at 3 pm tomorrow” is enough to add an event.
+
+![The pill opens into the home panel](docs/images/pill.gif)
 
 **What you copied** opens with <kbd>Win</kbd>+<kbd>V</kbd>: texts, links, colours, files, and pictures you can actually see.
 Type to search, arrows to choose, and <kbd>Enter</kbd> puts it right where you were typing. What you use often can be kept for good.
