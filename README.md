@@ -3,6 +3,9 @@
 <p align="center">A glass taskbar for Windows 11 that bends the light behind it.</p>
 <p align="center"><a href="https://github.com/smooth-glass/smooth-glass/releases/latest">Download</a> · <a href="CHANGELOG.md">What is new</a> · <a href="README.es.md">Español</a></p>
 
+<p align="center"><a href="docs/video/smooth-glass-launch.mp4?raw=true"><img src="docs/images/launch.webp" width="100%" alt="The launch film: glass over coloured rings, and the home panel opening from the bar"></a><br>
+<a href="docs/video/smooth-glass-launch.mp4?raw=true">Watch the launch film (30 seconds, with sound)</a></p>
+
 > **Smooth Glass is a modified version of [Smooth](https://github.com/fursonek/smooth) by fursonek**, made from its version 0.6.0 in December 2026. It is not
 > an official version, and the authors of Smooth neither made nor endorse the changes. For the original, go to
 > [fursonek/smooth](https://github.com/fursonek/smooth).
@@ -10,7 +13,7 @@
 <p align="center"><img src="docs/images/bar.jpg" width="100%" alt="The bar"></p>
 <p align="center"><img src="docs/images/home.jpg" width="29%" alt="The home panel"> <img src="docs/images/quick.jpg" width="38%" alt="Quick settings"> <img src="docs/images/start.jpg" width="31%" alt="Start"></p>
 
-The pictures are drawn by the program itself (`--render`), with made-up data.
+The pictures above, but for the film, are drawn by the program itself (`--render`), with made-up data. The interface in the film is recreated.
 
 It takes the place of the taskbar, the Start menu, Alt+Tab and the quick settings. One native program written in Rust: no browser
 engine, no background service, no account.

@@ -3,13 +3,16 @@
 <p align="center">Una barra de tareas de cristal para Windows 11 que curva la luz que tiene detrás.</p>
 <p align="center"><a href="https://github.com/smooth-glass/smooth-glass/releases/latest">Descargar</a> · <a href="README.md">English</a></p>
 
+<p align="center"><a href="docs/video/smooth-glass-launch.mp4?raw=true"><img src="docs/images/launch.webp" width="100%" alt="El vídeo de lanzamiento: cristal sobre anillos de color y el panel principal que se abre desde la barra"></a><br>
+<a href="docs/video/smooth-glass-launch.mp4?raw=true">Ver el vídeo de lanzamiento (30 segundos, en inglés y con sonido)</a></p>
+
 > **Smooth Glass es una versión modificada de [Smooth](https://github.com/fursonek/smooth), de fursonek**, hecha a partir de su versión 0.6.0 en diciembre de
 > 2026. No es una versión oficial: los autores de Smooth no han hecho estos cambios ni los avalan.
 
 <p align="center"><img src="docs/images/bar-es.jpg" width="100%" alt="La barra"></p>
 <p align="center"><img src="docs/images/home-es.jpg" width="29%" alt="El panel principal"> <img src="docs/images/quick-es.jpg" width="38%" alt="Los ajustes rápidos"> <img src="docs/images/start-es.jpg" width="31%" alt="Inicio"></p>
 
-Las imágenes las dibuja el propio programa, con datos inventados.
+Las imágenes las dibuja el propio programa, con datos inventados. La interfaz del vídeo está recreada.
 
 Sustituye la barra de tareas, el menú Inicio, Alt+Tab y los ajustes rápidos. Es un único programa nativo, escrito en Rust.
 
