@@ -45,6 +45,17 @@ jobs:
       - run: cargo build --release --locked -p smooth-shell
       - name: It says what it should
         run: test "$(target/release/smooth-glass.exe --version | tr -d '\r')" = "Smooth Glass ${TAG#v}"
+      # Nothing is released that Microsoft Defender takes for a threat: this then ends with an error. These machines leave their disks out of its scans.
+      - name: Defender finds nothing in it
+        shell: pwsh
+        run: |
+          Start-Service WinDefend
+          foreach ($e in (Get-MpPreference).ExclusionPath) { Remove-MpPreference -ExclusionPath $e }
+          $mp = (Get-ChildItem "$env:ProgramData\Microsoft\Windows Defender\Platform\*\MpCmdRun.exe" -ErrorAction SilentlyContinue | Sort-Object FullName | Select-Object -Last 1).FullName
+          if (-not $mp) { $mp = "$env:ProgramFiles\Windows Defender\MpCmdRun.exe" }
+          & $mp -SignatureUpdate
+          & $mp -Scan -ScanType 3 -File "$pwd\target\release\smooth-glass.exe" -DisableRemediation
+          exit $LASTEXITCODE
       - run: mkdir out && cp target/release/smooth-glass.exe notes.md out && cd out && sha256sum -t smooth-glass.exe > SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
