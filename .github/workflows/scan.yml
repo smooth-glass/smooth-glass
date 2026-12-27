@@ -1,0 +1,41 @@
+name: scan
+on: { push: { branches: [pictures], paths: ['.github/**'] } }
+permissions: { contents: read }
+jobs:
+  scan:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update && rustup default stable && rustup target add x86_64-pc-windows-gnu
+      - run: cargo build --release --locked -p smooth-shell
+      - run: cargo build --release --locked -p smooth-shell --target x86_64-pc-windows-gnu
+        continue-on-error: true
+      - name: Get the published one
+        shell: bash
+        run: |
+          mkdir out
+          curl -sSfL -o out/published-0.1.0.exe https://github.com/smooth-glass/smooth-glass/releases/download/v0.1.0/smooth-glass.exe
+          cp target/release/smooth-glass.exe out/new-msvc.exe
+          cp target/x86_64-pc-windows-gnu/release/smooth-glass.exe out/new-gnu.exe || true
+          sha256sum out/*
+      - name: Defender
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          Start-Service WinDefend
+          Get-Service WinDefend | Format-List Status, StartType
+          # Asks Microsoft by the sums of the files, and sends none of them.
+          Set-MpPreference -MAPSReporting Advanced -SubmitSamplesConsent NeverSend
+          $mp = (Get-ChildItem "$env:ProgramData\Microsoft\Windows Defender\Platform\*\MpCmdRun.exe" -ErrorAction SilentlyContinue | Sort-Object FullName | Select-Object -Last 1).FullName
+          if (-not $mp) { $mp = "$env:ProgramFiles\Windows Defender\MpCmdRun.exe" }
+          & $mp -SignatureUpdate
+          Get-MpComputerStatus | Format-List AMRunningMode, AntivirusEnabled, AntivirusSignatureVersion, AntivirusSignatureLastUpdated, AMEngineVersion, RealTimeProtectionEnabled
+          & $mp -ValidateMapsConnection
+          # The file every scanner has to find, put together here so that it is in no file of ours.
+          Set-Content -NoNewline out\eicar.txt ('X5O!P%@AP[4\PZX54(P^)7CC)7}$' + 'EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*')
+          foreach ($f in Get-ChildItem out) {
+            "=== $($f.Name)"
+            & $mp -Scan -ScanType 3 -File $f.FullName -DisableRemediation
+            "exit $LASTEXITCODE"
+          }
+          exit 0
