@@ -7,6 +7,11 @@
 > an official version, and the authors of Smooth neither made nor endorse the changes. For the original, go to
 > [fursonek/smooth](https://github.com/fursonek/smooth).
 
+<p align="center"><img src="docs/images/bar.jpg" width="100%" alt="The bar"></p>
+<p align="center"><img src="docs/images/home.jpg" width="29%" alt="The home panel"> <img src="docs/images/quick.jpg" width="38%" alt="Quick settings"> <img src="docs/images/start.jpg" width="31%" alt="Start"></p>
+
+The pictures are drawn by the program itself (`--render`), with made-up data.
+
 It takes the place of the taskbar, the Start menu, Alt+Tab and the quick settings. One native program written in Rust: no browser
 engine, no background service, no account.
 

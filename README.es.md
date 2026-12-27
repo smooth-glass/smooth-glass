@@ -6,6 +6,11 @@
 > **Smooth Glass es una versión modificada de [Smooth](https://github.com/fursonek/smooth), de fursonek**, hecha a partir de su versión 0.6.0 en diciembre de
 > 2026. No es una versión oficial: los autores de Smooth no han hecho estos cambios ni los avalan.
 
+<p align="center"><img src="docs/images/bar-es.jpg" width="100%" alt="La barra"></p>
+<p align="center"><img src="docs/images/home-es.jpg" width="29%" alt="El panel principal"> <img src="docs/images/quick-es.jpg" width="38%" alt="Los ajustes rápidos"> <img src="docs/images/start-es.jpg" width="31%" alt="Inicio"></p>
+
+Las imágenes las dibuja el propio programa, con datos inventados.
+
 Sustituye la barra de tareas, el menú Inicio, Alt+Tab y los ajustes rápidos. Es un único programa nativo, escrito en Rust.
 
 > **Estado: 0.1, beta.** Puede tener fallos. `smooth-glass.exe --try` lo abre junto a la barra de Windows sin cambiar nada: empieza por ahí.
