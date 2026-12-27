@@ -3,8 +3,7 @@
 <p align="center">A glass taskbar for Windows 11 that bends the light behind it.</p>
 <p align="center"><a href="https://github.com/smooth-glass/smooth-glass/releases/latest">Download</a> · <a href="CHANGELOG.md">What is new</a> · <a href="README.es.md">Español</a></p>
 
-<p align="center"><a href="docs/video/smooth-glass-launch.mp4?raw=true"><img src="docs/images/launch.webp" width="100%" alt="The launch film: glass over coloured rings, and the home panel opening from the bar"></a><br>
-<a href="docs/video/smooth-glass-launch.mp4?raw=true">Watch the launch film (30 seconds, with sound)</a></p>
+https://github.com/user-attachments/assets/51180f5c-4aa9-4f25-ae92-7f813ea7649e
 
 > **Smooth Glass is a modified version of [Smooth](https://github.com/fursonek/smooth) by fursonek**, made from its version 0.6.0 in December 2026. It is not
 > an official version, and the authors of Smooth neither made nor endorse the changes. For the original, go to

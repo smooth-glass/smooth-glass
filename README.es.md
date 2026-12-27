@@ -3,8 +3,7 @@
 <p align="center">Una barra de tareas de cristal para Windows 11 que curva la luz que tiene detrás.</p>
 <p align="center"><a href="https://github.com/smooth-glass/smooth-glass/releases/latest">Descargar</a> · <a href="README.md">English</a></p>
 
-<p align="center"><a href="docs/video/smooth-glass-launch.mp4?raw=true"><img src="docs/images/launch.webp" width="100%" alt="El vídeo de lanzamiento: cristal sobre anillos de color y el panel principal que se abre desde la barra"></a><br>
-<a href="docs/video/smooth-glass-launch.mp4?raw=true">Ver el vídeo de lanzamiento (30 segundos, en inglés y con sonido)</a></p>
+https://github.com/user-attachments/assets/51180f5c-4aa9-4f25-ae92-7f813ea7649e
 
 > **Smooth Glass es una versión modificada de [Smooth](https://github.com/fursonek/smooth), de fursonek**, hecha a partir de su versión 0.6.0 en diciembre de
 > 2026. No es una versión oficial: los autores de Smooth no han hecho estos cambios ni los avalan.
