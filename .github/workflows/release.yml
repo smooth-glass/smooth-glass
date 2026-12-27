@@ -64,5 +64,5 @@ jobs:
         uses: actions/attest@v4
         with:
           subject-path: out/smooth-glass.exe
-      # Somebody has to publish the draft. Running copies look for a file of this name, and compare it with the sum GitHub keeps.
-      - run: gh release create "$TAG" out/smooth-glass.exe out/SHA256SUMS.txt --draft --verify-tag --title "Smooth Glass ${TAG#v}" --notes-file out/notes.md
+      # Running copies look for a file of this name, and compare it with the sum GitHub keeps.
+      - run: gh release create "$TAG" out/smooth-glass.exe out/SHA256SUMS.txt --verify-tag --title "Smooth Glass ${TAG#v}" --notes-file out/notes.md
