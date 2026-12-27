@@ -503,6 +503,9 @@ impl App {
             if let Some(l) = s.look.take() {
                 jobs::behind(&self.link, l);
             }
+            if let Some(l) = s.learn.take() {
+                jobs::learn(&self.link, l);
+            }
         }
         self.timers.iter().map(|t| t.1).chain(next).min()
     }
@@ -1282,6 +1285,11 @@ impl App {
             Msg::Behind(monitor, seen) => {
                 if let Some(s) = self.screens.iter_mut().find(|s| s.m.id == monitor) {
                     s.looked(seen);
+                }
+            }
+            Msg::Desk(monitor, new) => {
+                if let Some(s) = self.screens.iter_mut().find(|s| s.m.id == monitor) {
+                    s.learned(new);
                 }
             }
             Msg::Wallpaper(small, accent, sharp) => {

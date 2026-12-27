@@ -75,6 +75,7 @@ pub enum Msg {
     /// The edge of a piece of glass, by the number it was asked for with.
     Edge(u64, Pixels),
     Behind(isize, Seen),
+    Desk(isize, Learned),
     /// What is behind the bar of a screen can be shown as it moves, or no longer.
     Live(isize, crate::overlay::Slot, crate::live::State),
     /// Windows had to start the driver of the graphics card again while we were drawing on it.
@@ -789,6 +790,78 @@ pub fn behind(link: &Link, l: Look) {
     });
 }
 
+/// A picture of a part of the screen, and the places in it where anything but the desktop was to be seen.
+#[derive(Clone)]
+pub struct Bare {
+    pub px: Arc<Pixels>,
+    pub at: Rect,
+    pub holes: Vec<Rect>,
+}
+/// Find out how the desktop looks with its icons: they are not in the picture it is made from.
+pub struct Learn {
+    pub monitor: isize,
+    pub origin: (i32, i32),
+    pub size: (f32, f32),
+    /// The desktop picture, and all that is known by now.
+    pub wall: Arc<Pixels>,
+    pub desk: Arc<Pixels>,
+    /// What was seen before glass came to lie there.
+    pub bare: Vec<Bare>,
+    /// Where our glass is with its shadow, and how far that of a window goes. `None`: do not look at the screen, for the glass is moving.
+    pub own: Option<(Vec<Rect>, f32)>,
+    pub lens: Lens,
+}
+pub struct Learned {
+    pub wall: Arc<Pixels>,
+    /// How many of the pictures are in it, and where our glass was if the screen is, too.
+    pub bare: usize,
+    pub own: Option<Vec<Rect>>,
+    /// `None` if there is nothing new.
+    pub desk: Option<Scenery>,
+}
+pub fn learn(link: &Link, l: Learn) {
+    let link = link.clone();
+    thread("desk", move || {
+        let mut desk = l.bare.iter().fold(None, |new: Option<Pixels>, b| learned(new.as_ref().unwrap_or(&l.desk), l.size, &b.px, b.at, &b.holes).or(new));
+        if let Some((own, more)) = &l.own {
+            let there = crate::live::windows();
+            let p = smooth_platform::image::screen(l.origin.0, l.origin.1, l.size.0 as i32, l.size.1 as i32);
+            // Whatever is just going somewhere would be taken for a part of the desktop.
+            if let Some(p) = p.filter(|_| crate::live::windows() == there) {
+                let windows = there.iter().map(|t| t.at.offset(-l.origin.0 as f32, -l.origin.1 as f32).inset(-more, -more));
+                let holes: Vec<Rect> = own.iter().copied().chain(windows).collect();
+                let new = learned(desk.as_ref().unwrap_or(&l.desk), l.size, &p.shrink(p.w / 2, p.h / 2), rect(0.0, 0.0, l.size.0, l.size.1), &holes);
+                desk = new.or(desk);
+            }
+        }
+        let desk = desk.map(|p| l.lens.scenery(Arc::new(p), rect(0.0, 0.0, l.size.0, l.size.1)));
+        link.send(Msg::Desk(l.monitor, Learned { wall: l.wall, bare: l.bare.len(), own: l.own.map(|o| o.0), desk }));
+    });
+}
+/// The desktop with what a picture of `at` shows of it, outside of the holes. `None` if that is nothing new. `screen`: the size of
+/// all that `desk` shows.
+fn learned(desk: &Pixels, screen: (f32, f32), seen: &Pixels, at: Rect, holes: &[Rect]) -> Option<Pixels> {
+    let (kx, ky) = (screen.0 / desk.w as f32, screen.1 / desk.h as f32);
+    let (sx, sy) = (seen.w as f32 / at.w, seen.h as f32 / at.h);
+    let to = |v: f32, max: u32| v.clamp(0.0, max as f32) as u32;
+    let mut new: Option<Pixels> = None;
+    for y in to((at.y / ky).ceil(), desk.h)..to((at.bottom() / ky).floor(), desk.h) {
+        for x in to((at.x / kx).ceil(), desk.w)..to((at.right() / kx).floor(), desk.w) {
+            let (px, py) = ((x as f32 + 0.5) * kx, (y as f32 + 0.5) * ky);
+            if holes.iter().any(|w| w.contains(px, py)) {
+                continue;
+            }
+            let (u, v) = ((((px - at.x) * sx) as u32).min(seen.w - 1), (((py - at.y) * sy) as u32).min(seen.h - 1));
+            let (from, to) = (((v * seen.w + u) * 4) as usize, ((y * desk.w + x) * 4) as usize);
+            let c = &seen.bgra[from..from + 4];
+            if (0..3).any(|i| new.as_ref().unwrap_or(desk).bgra[to + i].abs_diff(c[i]) > 6) {
+                new.get_or_insert_with(|| desk.clone()).bgra[to..to + 4].copy_from_slice(c);
+            }
+        }
+    }
+    new
+}
+
 /// Scenes that are blurred in another way than the glass is meant to be by now.
 pub struct Soften {
     pub monitor: isize,
@@ -840,6 +913,52 @@ mod tests {
         assert!(fill(&mut p, of, &[rect(100.0, 50.0, 32.0, 10.0)]));
         assert!(p.bgra.as_chunks::<4>().0.iter().all(|q| *q == [10, 10, 10, 255]));
         assert!(!fill(&mut p, of, &[rect(0.0, 0.0, 500.0, 500.0)]), "nothing is known");
+    }
+    #[test]
+    fn icons_are_learned_where_nothing_is_in_the_way() {
+        let plain = |w: u32, h: u32, v: u8| Pixels { w, h, bgra: [v; 4].repeat((w * h) as usize) };
+        // Half the size of the screen, and a look at a part of it, with a window over its right side.
+        let desk = plain(100, 50, 40);
+        let at = rect(40.0, 20.0, 80.0, 40.0);
+        let window = rect(80.0, 0.0, 120.0, 100.0);
+        let new = learned(&desk, (200.0, 100.0), &plain(40, 20, 200), at, &[window]).unwrap();
+        let v = |x: u32, y: u32| new.bgra[((y * 100 + x) * 4) as usize];
+        assert_eq!((v(20, 10), v(39, 29), v(41, 15), v(19, 15), v(30, 9)), (200, 200, 40, 40, 40));
+        assert!(learned(&new, (200.0, 100.0), &plain(40, 20, 200), at, &[window]).is_none(), "nothing new");
+    }
+    /// Settings opened over icons and carried away from there: far off, the edge has to bend the same as if it had opened there.
+    #[test]
+    fn the_edge_shows_the_icons_wherever_the_glass_is_carried() {
+        // A screen of 1600 by 900 with a sky and rows of white icons, and the picture of the sky alone, both at half the size.
+        let sky = |i: usize| [30 + (i / 800 / 4) as u8, 60, 160, 255];
+        let icon = |i: usize| i % 800 % 60 > 25 && i / 800 % 60 > 25;
+        let wall = Arc::new(Pixels { w: 800, h: 450, bgra: (0..800 * 450).flat_map(sky).collect() });
+        let real = Pixels { w: 800, h: 450, bgra: (0..800 * 450).flat_map(|i| if icon(i) { [250; 4] } else { sky(i) }).collect() };
+        let (all, size) = (rect(0.0, 0.0, 1600.0, 900.0), (1600.0, 900.0));
+        // Before it opened, the place and 40 pixels around it were looked at. Then the screen, with the glass in the way.
+        let open = rect(400.0, 200.0, 700.0, 500.0);
+        let near = open.inset(-40.0, -40.0);
+        let part = (near.y as usize / 2..near.bottom() as usize / 2).flat_map(|y| &real.bgra[(y * 800 + near.x as usize / 2) * 4..(y * 800 + near.right() as usize / 2) * 4]);
+        let shot = Pixels { w: near.w as u32 / 2, h: near.h as u32 / 2, bgra: part.copied().collect() };
+        let mut now = real.clone();
+        for (i, c) in now.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            if open.contains((i % 800 * 2) as f32, (i / 800 * 2) as f32) {
+                *c = [0, 255, 0, 255];
+            }
+        }
+        let desk = learned(&wall, size, &shot, near, &[]).unwrap();
+        let desk = learned(&desk, size, &now, all, &[open.inset(-20.0, -20.0)]).unwrap();
+        let lens = Lens { frost: true, ..lens(true) };
+        let edge = |p: &Pixels, glass: Rect| {
+            let behind = lens.scenery(Arc::new(p.clone()), all);
+            Ask { number: 0, glass, radius: 24.0, scale: 1.0, quick: false, pal: lens.pals[1], behind, frost: true }.paint()
+        };
+        let far = |a: &Pixels, b: &Pixels| a.bgra.iter().zip(&b.bgra).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        for at in [open, open.offset(60.0, 0.0), open.offset(-250.0, 130.0), open.offset(480.0, -190.0)] {
+            let right = edge(&real, at);
+            assert!(far(&edge(&desk, at), &right) < 8, "at {at:?}");
+            assert!(far(&edge(&wall, at), &right) > 40, "without the icons it is another edge");
+        }
     }
     fn lens(dark: bool) -> Lens {
         Lens { blur: 17.0, pals: [false, true].map(|d| Palette::new(d, smooth_core::color::rgb(0x7aa2f7), 0.0)), dark, adapt: true, frost: false }

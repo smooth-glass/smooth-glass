@@ -1,59 +1,48 @@
-name: scan
+# A build to try before anything is released: tested, scanned by Defender, and kept as a file of this run.
+name: trial
 on: { push: { branches: [pictures], paths: ['.github/**'] } }
-permissions: { contents: read, actions: read }
+permissions: { contents: read }
 jobs:
-  scan:
+  trial:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Get the one that ci built from main
-        shell: bash
-        env: { GH_TOKEN: "${{ github.token }}" }
+      - run: rustup update stable --no-self-update && rustup default stable
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - run: cargo build --release --locked -p smooth-shell
+      - shell: bash
         run: |
-          mkdir out got
-          gh run download 52138161556 -D got
-          find got -type f
-          cp "$(find got -name smooth-glass.exe | head -1)" out/ci-main.exe
-          sha256sum out/*
+          mkdir out && cp target/release/smooth-glass.exe out/
+          out/smooth-glass.exe --version
+          sha256sum out/smooth-glass.exe
       - name: Defender
         shell: pwsh
         run: |
-          $ErrorActionPreference = 'Continue'
           Start-Service WinDefend
-          Get-Service WinDefend | Format-List Status, StartType
           # Asks Microsoft by the sums of the files, and sends none of them.
           Set-MpPreference -MAPSReporting Advanced -SubmitSamplesConsent NeverSend
+          foreach ($e in (Get-MpPreference).ExclusionPath) { Remove-MpPreference -ExclusionPath $e }
           $mp = (Get-ChildItem "$env:ProgramData\Microsoft\Windows Defender\Platform\*\MpCmdRun.exe" -ErrorAction SilentlyContinue | Sort-Object FullName | Select-Object -Last 1).FullName
           if (-not $mp) { $mp = "$env:ProgramFiles\Windows Defender\MpCmdRun.exe" }
           & $mp -SignatureUpdate
-          Get-MpComputerStatus | Format-List AMRunningMode, AntivirusEnabled, AntivirusSignatureVersion, AntivirusSignatureLastUpdated, AMEngineVersion, RealTimeProtectionEnabled
           & $mp -ValidateMapsConnection
-          "Exclusions:"; (Get-MpPreference).ExclusionPath
-          foreach ($e in (Get-MpPreference).ExclusionPath) { Remove-MpPreference -ExclusionPath $e }
           # The file every scanner has to find, put together here so that it is in no file of ours.
           $test = 'X5O!P%@AP[4\PZX54(P^)7CC)7}$' + 'EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*'
-          [IO.File]::WriteAllText("$pwd\out\control.txt", $test)
-          foreach ($f in Get-ChildItem out) {
-            "=== $($f.Name)"
-            & $mp -Scan -ScanType 3 -File $f.FullName -DisableRemediation
-            "exit $LASTEXITCODE"
-          }
-          "=== With real-time protection, as if downloaded"
+          [IO.File]::WriteAllText("$pwd\control.txt", $test)
+          & $mp -Scan -ScanType 3 -File "$pwd\control.txt" -DisableRemediation
+          if ($LASTEXITCODE -ne 2) { "The control was not found."; exit 1 }
+          & $mp -Scan -ScanType 3 -File "$pwd\out\smooth-glass.exe" -DisableRemediation
+          if ($LASTEXITCODE -ne 0) { exit 1 }
           Set-MpPreference -DisableRealtimeMonitoring $false
           Start-Sleep 20
-          Get-MpComputerStatus | Format-List RealTimeProtectionEnabled, OnAccessProtectionEnabled, IoavProtectionEnabled
-          "Exclusions left:"; (Get-MpPreference).ExclusionPath
           mkdir again | Out-Null
-          foreach ($f in Get-ChildItem out) {
-            $to = "$pwd\again\$($f.Name)"
-            try {
-              [IO.File]::WriteAllBytes($to, [IO.File]::ReadAllBytes($f.FullName))
-              Set-Content -LiteralPath $to -Stream Zone.Identifier -Value "[ZoneTransfer]`r`nZoneId=3"
-              if ($to -like '*.exe') { "$($f.Name) version:"; & $to --version | Out-String }
-              Start-Sleep 15
-              "$($f.Name) read again: $([IO.File]::ReadAllBytes($to).Length)"
-            } catch { "$($f.Name) REFUSED: $($_.Exception.Message)" }
-          }
-          "Detections:"; Get-MpThreatDetection | Format-List ThreatID, Resources, InitialDetectionTime
-          Get-MpThreat | Format-List ThreatName, ThreatID
+          $to = "$pwd\again\smooth-glass.exe"
+          [IO.File]::WriteAllBytes($to, [IO.File]::ReadAllBytes("$pwd\out\smooth-glass.exe"))
+          & $to --version | Out-String
+          Start-Sleep 15
+          "With real-time protection $((Get-MpComputerStatus).RealTimeProtectionEnabled), read again: $([IO.File]::ReadAllBytes($to).Length)"
           exit 0
+      - uses: actions/upload-artifact@v4
+        with: { name: smooth-glass-0.2.1-trial, path: out/smooth-glass.exe, if-no-files-found: error }

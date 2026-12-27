@@ -88,6 +88,12 @@ With the blur of Windows such looks are not needed, and they would hold up the d
 letters are easier to read. For that it is enough to look at what lies *around* the glass, after something has happened to the windows
 (`Overlay::look_beside`), and nothing is hidden for it.
 
+The icons are not in the desktop picture. Without them an edge in front of the desktop was right only near where the panel had opened, as far as the
+picture from before that goes (`Shoot`), and lost the icons as soon as Settings were carried further. So once a panel has come to rest there is one plain look at the
+screen, with nothing hidden for it (`Overlay::study`, `jobs::learn`). Whatever is not under any glass or window goes into the desktop picture, and what was seen before
+the glass came fills in the rest. `live` puts its windows on the same picture. It is looked at again when Settings are let go or windows have moved, while a panel is open.
+If anything moves meanwhile the look does not count.
+
 Where `live` has the windows anyway it knows better, and sooner: whenever something changes behind a piece of glass, the middle too, the card draws a few
 points of all that is there (`live::Glance`), ten times a second at most, and nobody waits for it. That goes to the interface as `Msg::Glimpse`, and a look
 only counts where there is none. It also holds while Settings are dragged.
