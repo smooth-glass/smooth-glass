@@ -616,7 +616,7 @@ fn brightness(px: &[u8], at: Rect, r: Rect, far: f32) -> Option<f32> {
             n += 1.0;
         }
     }
-    (n >= 8.0).then(|| sum / n)
+    (n >= 8.0).then_some(sum / n)
 }
 
 /// How one move by hand went, for the notes.
