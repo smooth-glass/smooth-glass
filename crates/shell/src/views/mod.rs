@@ -77,6 +77,7 @@ pub fn topics(w: &What) -> u32 {
         What::Island(I::Status) => CLOCK | NET | SOUND | POWER | WEATHER | PRIVACY,
         What::Island(I::Tray) => TRAY | ICONS,
         What::Island(I::ShowDesktop) => 0,
+        What::Island(I::Tuck) => VIEW,
         What::Island(I::Apps) | What::Widget(I::Apps) => APPS | ICONS,
         What::Island(I::Memory | I::Cpu | I::Disk | I::Network) => STATS,
         What::Widget(I::Memory | I::Cpu | I::Disk | I::Network) => STATS | ICONS,
@@ -188,11 +189,11 @@ fn swatch(t: &str) -> Option<smooth_core::color::Color> {
 pub fn radius(w: &What, h: f32) -> f32 {
     match w {
         What::Island(_) => (h / 2.0).min(24.0),
-        What::Menu(_) => 18.0,
+        What::Menu(_) => 20.0,
         What::Carried(_) => 15.0,
         What::Tip(_) => 11.0,
         What::Widget(_) | What::Weather | What::Windows(_) => 24.0,
-        _ => 28.0,
+        _ => 32.0,
     }
 }
 

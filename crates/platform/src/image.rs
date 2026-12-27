@@ -167,6 +167,25 @@ pub fn from_hbitmap(b: HBITMAP) -> Option<Pixels> {
         (n != 0).then_some(Pixels { w: w as u32, h: h as u32, bgra })
     }
 }
+/// What a part of the screen shows right now. Where nothing is, there is black.
+pub fn screen(x: i32, y: i32, w: i32, h: i32) -> Option<Pixels> {
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    unsafe {
+        let dc = GetDC(None);
+        let mem = CreateCompatibleDC(Some(dc));
+        let bmp = CreateCompatibleBitmap(dc, w, h);
+        let old = SelectObject(mem, bmp.into());
+        let ok = BitBlt(mem, 0, 0, w, h, Some(dc), x, y, SRCCOPY).is_ok();
+        SelectObject(mem, old);
+        let p = ok.then(|| from_hbitmap(bmp)).flatten();
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(mem);
+        ReleaseDC(None, dc);
+        p
+    }
+}
 fn premultiply(p: &mut Pixels) {
     for q in p.bgra.as_chunks_mut::<4>().0 {
         let a = q[3] as u32;

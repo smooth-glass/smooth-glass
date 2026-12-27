@@ -124,7 +124,7 @@ pub fn text_cursor(on: bool) {
 }
 
 fn call_message() -> u32 {
-    unsafe { RegisterWindowMessageW(w!("SmoothShellCall")) }
+    unsafe { RegisterWindowMessageW(w!("SmoothGlassShellCall")) }
 }
 
 unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -283,8 +283,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
     }
 }
 
-pub const CLASS: PCWSTR = w!("SmoothShell");
-const HOST: PCWSTR = w!("SmoothShellHost");
+pub const CLASS: PCWSTR = w!("SmoothGlassShell");
+const HOST: PCWSTR = w!("SmoothGlassShellHost");
 
 pub fn register() -> Result<()> {
     unsafe {
@@ -336,7 +336,6 @@ pub fn pair(x: i32, y: i32, w: i32, h: i32) -> Result<(isize, isize)> {
             let _ = SetPropW(h, w!("NonRudeHWND"), Some(HANDLE(1 as _)));
             let on = BOOL(1);
             use windows::Win32::Graphics::Dwm::*;
-            let _ = DwmSetWindowAttribute(h, DWMWA_USE_HOSTBACKDROPBRUSH, &on as *const _ as _, 4);
             // Neither shows up in Win+Tab, and "show desktop" leaves them alone.
             let _ = DwmSetWindowAttribute(h, DWMWA_EXCLUDED_FROM_PEEK, &on as *const _ as _, 4);
         }
@@ -381,6 +380,26 @@ pub fn destroy(h: isize) {
 pub fn nudge(h: isize) {
     unsafe {
         let _ = PostMessageW(Some(hwnd(h)), WM_NULL, WPARAM(0), LPARAM(0));
+    }
+}
+/// What a part of the desktop looks like without two windows of ours. For the blink of an eye they are left out of
+/// every picture of the screen, though never off the screen itself. Not for the thread that draws: it waits.
+pub fn without(ours: [isize; 2], (x, y, w, h): (i32, i32, i32, i32)) -> Option<smooth_platform::image::Pixels> {
+    use windows::Win32::Graphics::Dwm::DwmFlush;
+    unsafe {
+        let hidden = ours.iter().all(|h| SetWindowDisplayAffinity(hwnd(*h), WDA_EXCLUDEFROMCAPTURE).is_ok());
+        let p = if hidden {
+            // The next frame may already be on its way.
+            let _ = DwmFlush();
+            let _ = DwmFlush();
+            smooth_platform::image::screen(x, y, w, h)
+        } else {
+            None
+        };
+        for h in ours {
+            let _ = SetWindowDisplayAffinity(hwnd(h), WDA_NONE);
+        }
+        p
     }
 }
 /// Does one of our windows hold the mouse?

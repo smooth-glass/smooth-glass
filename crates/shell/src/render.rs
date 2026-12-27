@@ -1,11 +1,12 @@
-//! Draws any view into a file, without touching the screen: `smooth --render home out.png`.
+//! Draws any view into a file, without touching the screen: `smooth-glass --render home out.png`.
 //! Used to look at the interface while working on it, and for the pictures in the docs.
+use crate::jobs::Scenery;
 use crate::state::*;
 use crate::ui::*;
 use crate::{layout, views};
 use smooth_compose::{Bitmap, Gfx, Painter};
 use smooth_core::agents::{Agent, Phase};
-use smooth_core::color::{rgb, Color, Palette};
+use smooth_core::color::{rgb, Color, Palette, BEVEL};
 use smooth_core::config::{Agents, Config, Island};
 use smooth_core::date::Date;
 use smooth_core::edit::TextBox;
@@ -65,10 +66,11 @@ pub fn run(args: &[String]) -> Result<()> {
             std::process::exit(2);
         };
         let out = args.get(1).cloned().unwrap_or("out.png".into());
+        let picture = val("wall").and_then(|f| os::image::load(f, 4096).ok());
         // The first pass finds out which pictures are needed.
         for _ in 0..2 {
             gfx.shared.cut();
-            let (w, h, px) = paint(&gfx, &st, &list, scale)?;
+            let (w, h, px) = paint(&gfx, &st, &list, scale, picture.as_ref())?;
             let wanted: Vec<String> = st.wanted.borrow_mut().drain().collect();
             for k in wanted {
                 let i = crate::icons::load(&k, None).map(|p| Bitmap::new(p.w, p.h, p.bgra));
@@ -368,7 +370,10 @@ fn layers(gfx: &Rc<Gfx>, demo: impl Fn() -> State, mut icons: std::collections::
             all.insert(key, view);
         }
         let p = &st.pal;
-        all.insert("palette".into(), serde_json::json!({ "accent": hex(p.accent), "text": hex(p.text), "dim": hex(p.dim), "rim": hex(p.rim), "top": hex(p.tint.0), "bottom": hex(p.tint.1) }));
+        all.insert(
+            "palette".into(),
+            serde_json::json!({ "accent": hex(p.accent), "text": hex(p.text), "dim": hex(p.dim), "rim": hex(p.light(1.0)[1].1), "top": hex(p.tint.0), "bottom": hex(p.tint.1) }),
+        );
     }
     let _ = std::fs::write(dir.join("layers.json"), serde_json::Value::Object(all).to_string());
     Ok(())
@@ -379,7 +384,7 @@ fn new_version(newer: bool) -> Update {
     let item = |t: &str| Note::Item(t.into());
     let notes = vec![
         Note::Head("New".into()),
-        item("Smooth updates itself: the pill tells when there is a new version, one click brings it."),
+        item("Smooth Glass updates itself: the pill tells when there is a new version, one click brings it."),
         item("Windows can be moved to another screen by dragging their preview."),
         Note::Head("Better".into()),
         item("Alt+Tab lays windows out wider than tall."),
@@ -394,27 +399,50 @@ fn agent(title: &str, phase: Phase) -> Agent {
     Agent { id: title.into(), title: title.into(), project: "Notes".into(), run: String::new(), phase }
 }
 
-fn glass(p: &mut Painter, st: &State, r: Rect, radius: f32) {
+fn glass(p: &mut Painter, pal: &Palette, r: Rect, radius: f32, k: f32, behind: Option<&Scenery>) {
     for i in (1..=14).rev() {
         let g = i as f32 * 1.6;
-        p.fill(rect(r.x - g, r.y - g + 5.0, r.w + 2.0 * g, r.h + 2.0 * g), radius + g, Color::BLACK.alpha(if st.pal.dark { 0.018 } else { 0.007 }));
+        p.fill(rect(r.x - g, r.y - g + 5.0, r.w + 2.0 * g, r.h + 2.0 * g), radius + g, Color::BLACK.alpha(0.006));
     }
-    p.fill_gradient(r, radius, &[(0.0, st.pal.tint.0), (1.0, st.pal.tint.1)], false);
-    p.stroke(r, radius, 1.0, st.pal.rim);
+    let at = r.scale(k);
+    if let Some(b) = behind {
+        let (w, h) = (at.w.round() as u32, at.h.round() as u32);
+        let soft = crate::jobs::picture(&b.soft[pal.dark as usize], b.at);
+        let (kx, ky) = (soft.w as f32 / soft.at.w, soft.h as f32 / soft.at.h);
+        let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let (u, v) = ((x as f32 + 0.5 + at.x) * kx - 0.5, (y as f32 + 0.5 + at.y) * ky - 0.5);
+                bgra.extend((0..3).map(|c| (soft.channel(u, v, c) * 255.0).round() as u8));
+                bgra.push(255);
+            }
+        }
+        p.image(&Bitmap::new(w, h, bgra), r, radius.min(r.h / 2.0), 1.0);
+    }
+    p.fill_gradient(r, radius, &pal.body(), false);
+    if let Some(b) = behind {
+        let a = crate::jobs::Ask { number: 0, glass: at, radius: radius * k, scale: k, quick: false, pal: *pal, behind: b.clone() };
+        let q = a.paint();
+        p.image(&Bitmap::new(q.w, q.h, q.bgra), r, 0.0, 1.0);
+    }
+    for (from, width, k) in BEVEL {
+        p.stroke_light(r.inset(from, from), radius.min(r.h / 2.0) - from, width, &pal.light(k));
+    }
+    p.stroke_light(r, radius, 1.0, &pal.light(1.0));
 }
 
 /// One view the way the compositor would show it.
-pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect) -> Out {
+pub fn view(p: &mut Painter, st: &State, pal: &Palette, ctx: Ctx, w: &What, r: Rect) -> Out {
     let mut out = Out::default();
     p.inner(r, |p| {
-        let mut ui = Ui::new(p, st, ctx);
+        let mut ui = Ui::on(p, st, ctx, *pal);
         views::draw(&mut ui, w);
         out = ui.out;
         if let Some((r, q)) = out.ring {
-            p.stroke(r, q, 2.0, st.pal.accent);
+            p.stroke(r, q, 2.0, pal.accent);
         }
         for s in &out.sprites {
-            draw_sprite(p, &st.pal, &s.draw, s.r);
+            draw_sprite(p, pal, &s.draw, s.r);
         }
         if let Some((r, c)) = out.wave {
             for i in 0..5 {
@@ -426,7 +454,7 @@ pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect) -> Out {
             p.text(t, *r, *s);
         }
         if let Some(r) = out.caret {
-            p.fill(r, 0.8, st.pal.accent);
+            p.fill(r, 0.8, pal.accent);
         }
         for (_, r) in &out.thumbs {
             p.fill_gradient(*r, 9.0, &[(0.0, rgb(0x2b3350)), (1.0, rgb(0x10131f))], false);
@@ -434,14 +462,14 @@ pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect) -> Out {
         if let Some((r, h)) = out.body {
             p.clip(r);
             p.inner(rect(r.x, r.y, r.w, h), |p| {
-                let mut ui = Ui::new(p, st, ctx);
+                let mut ui = Ui::on(p, st, ctx, *pal);
                 views::body(&mut ui, w);
                 let o = ui.out;
                 if let Some((r, q)) = o.ring {
-                    p.stroke(r, q, 2.0, st.pal.accent);
+                    p.stroke(r, q, 2.0, pal.accent);
                 }
                 if let Some(c) = o.caret {
-                    p.fill(c, 0.8, st.pal.accent);
+                    p.fill(c, 0.8, pal.accent);
                 }
             });
             p.unclip();
@@ -449,7 +477,7 @@ pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect) -> Out {
     });
     out
 }
-fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32) -> Result<(u32, u32, Vec<u8>)> {
+fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32, picture: Option<&Pixels>) -> Result<(u32, u32, Vec<u8>)> {
     let sh = &gfx.shared;
     let mut ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
     let (w, h) = match list.first() {
@@ -460,25 +488,31 @@ fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32) -> Result<(u32, u
         }
     };
     let (pw, ph) = ((w * scale) as u32, (h * scale) as u32);
+    let lens = crate::jobs::Lens::new(st, scale);
+    let behind = picture.map(|i| lens.scenery(Arc::new(os::wallpaper::crop(i, pw, ph)), rect(0.0, 0.0, pw as f32, ph as f32)));
+    let desktop = behind.as_ref().map(|b| Bitmap::new(b.px.w, b.px.h, b.px.bgra.clone()));
     let px = gfx.offscreen(pw, ph, scale, |p| {
-        match &st.wallpaper {
+        match desktop.as_ref().or(st.wallpaper.as_ref()) {
             Some(b) => p.image(b, p.area(), 0.0, 1.0),
             None => p.fill_gradient(p.area(), 0.0, &[(0.0, rgb(0x3a4a7a)), (1.0, rgb(0xb0688c))], true),
         }
+        let suit = |r: Rect| behind.as_ref().map_or(st.pal, |b| lens.suit(b, r.scale(scale), None));
         match list.first() {
             None => {
                 let all = layout::islands(st, sh, &mut ctx, None);
                 for (i, r) in all {
                     let r = r.offset(0.0, h - ctx.h);
                     let what = What::Island(i);
-                    glass(p, st, r, views::radius(&what, r.h));
-                    view(p, st, ctx, &what, r);
+                    let pal = suit(r);
+                    glass(p, &pal, r, views::radius(&what, r.h), scale, behind.as_ref());
+                    view(p, st, &pal, ctx, &what, r);
                 }
             }
             Some(x) => {
                 let r = rect(40.0, 40.0, w - 80.0, h - 80.0);
-                glass(p, st, r, views::radius(x, r.h));
-                view(p, st, ctx, x, r);
+                let pal = suit(r);
+                glass(p, &pal, r, views::radius(x, r.h), scale, behind.as_ref());
+                view(p, st, &pal, ctx, x, r);
             }
         }
     })?;
@@ -518,7 +552,8 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         }
         st.wallpaper = Some(Bitmap::new(p.w, p.h, p.bgra));
     }
-    st.pal = Palette::new(dark, st.accent, st.cfg.look.tint);
+    st.pal = Palette::new(dark, st.accent, st.cfg.look.shade);
+    st.tone = st.accent;
     let app = |id: &str, name: &str, t: &str| os::apps::App { id: id.into(), name: name.into(), target: t.into(), ..Default::default() };
     st.apps = vec![
         app("Microsoft.Windows.Explorer", "Explorer", ""),
@@ -610,6 +645,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     st.battery = Some(os::power::Battery { percent: 78, charging: false, plugged: false, saver: false, minutes: Some(312) });
     st.screens = vec![os::power::Screen { monitor: 1, level: 0.7 }];
     st.mode = Some(os::power::Mode::Balanced);
+    st.night_light = Some(true);
     st.plans = vec![os::power::Plan { id: 1, name: "Balanced".into(), active: true }, os::power::Plan { id: 2, name: "High performance".into(), active: false }];
     const GB: u64 = 1 << 30;
     let disk = |letter, label: &str, free, total, busy| os::stats::Disk { letter, label: label.into(), free: free * GB, total: total * GB, busy };

@@ -74,7 +74,7 @@ fn network_answers() {
 fn releases() {
     feed(
         &[
-            r##"{"tag_name":"v0.3.0","html_url":"https://github.com/fursonek/smooth/releases/tag/v0.3.0","body":"Hi\n## New\n- **a** [b](c) `d`\n  e","assets":[{"name":"smooth.exe","size":3000000,"digest":"sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","url":"https://api.github.com/repos/fursonek/smooth/releases/assets/1","browser_download_url":"https://github.com/fursonek/smooth/releases/download/v0.3.0/smooth.exe"}]}"##,
+            r##"{"tag_name":"v0.3.0","html_url":"https://github.com/smooth-glass/smooth-glass/releases/tag/v0.3.0","body":"Hi\n## New\n- **a** [b](c) `d`\n  e","assets":[{"name":"smooth-glass.exe","size":3000000,"digest":"sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","url":"https://api.github.com/repos/smooth-glass/smooth-glass/releases/assets/1","browser_download_url":"https://github.com/smooth-glass/smooth-glass/releases/download/v0.3.0/smooth-glass.exe"}]}"##,
         ],
         |t| drop(release::read(t)),
     );
@@ -125,7 +125,7 @@ fn typed_text() {
     let text = toml_of(&config::Config::default());
     feed(&[&text], |t| {
         let c = config::Config::parse(t);
-        assert!(c.bar.order.contains(&config::Island::Apps) && (0.3..=0.95).contains(&c.look.tint));
+        assert!(c.bar.order.contains(&config::Island::Apps) && [c.look.blur, c.look.shade].iter().all(|v| (0.0..=1.0).contains(v)));
     });
 }
 

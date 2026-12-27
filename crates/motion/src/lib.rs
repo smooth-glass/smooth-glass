@@ -110,6 +110,11 @@ impl Animated {
     pub fn settled(&self, now: Instant) -> bool {
         self.instant || now.saturating_duration_since(self.start).as_secs_f32() > self.spring.settle(0.0005)
     }
+    /// Give it a push, as fast as `by` on top of how fast it moves already.
+    pub fn push(&mut self, now: Instant, by: f32) {
+        let (x, v) = self.at(now);
+        *self = Self { from: x, velocity: v + by, start: now, instant: false, ..*self };
+    }
     pub fn set(&mut self, value: f32) {
         *self = Self { target: value, from: value, velocity: 0.0, instant: true, ..*self };
     }
@@ -178,6 +183,33 @@ impl Motion {
     /// Shrinking back never overshoots: a bounce on the way out reads as a glitch.
     pub fn retreat(&self) -> Option<Spring> {
         self.spring(19.0, 1.0)
+    }
+    // How glass gives when it changes its size. These five numbers and the pushes are those of the island in
+    // networkchannel/smooth-liquid-glass (GPL-3.0; its `motion` MIT or Apache-2.0).
+    /// An island opening into a panel, and closing again: a little firmer, so it feels crisp.
+    pub fn island(&self, opens: bool) -> Option<Spring> {
+        if opens {
+            self.spring(15.5, 0.72)
+        } else {
+            self.spring(19.5, 0.86)
+        }
+    }
+    /// A drop of glass that swells under the finger, and settles when it is let go.
+    pub fn drop(&self, swells: bool) -> Option<Spring> {
+        if swells {
+            self.spring(20.0, 0.58)
+        } else {
+            self.spring(22.0, 0.70)
+        }
+    }
+    /// The push on the width and the height that goes with it, in parts of the size for each second. What gets wider gets
+    /// flatter first, and the other way round, as something soft does that keeps its volume.
+    pub fn give(&self, opens: bool) -> (f32, f32) {
+        if self.reduced || self.style == Style::Calm {
+            return (0.0, 0.0);
+        }
+        let (w, h) = if opens { (0.52, -0.34) } else { (-0.42, 0.27) };
+        (w * self.k(), h * self.k())
     }
     /// Selection rings, dragged things finding their place, icon magnification.
     pub fn follow(&self) -> Option<Spring> {
@@ -251,6 +283,28 @@ mod tests {
         assert!((s.sample(0.0, 0.0, 1.0, 3.0).0 - 1.0).abs() < 1e-4);
     }
 
+    #[test]
+    fn glass_gives_and_comes_back() {
+        let (m, t0) = (Motion::default(), Instant::now());
+        assert!(m.island(true).unwrap().overshoot() > m.island(false).unwrap().overshoot());
+        assert!(m.drop(true).unwrap().overshoot() > m.drop(false).unwrap().overshoot());
+        for opens in [true, false] {
+            let ((w, h), s) = (m.give(opens), m.island(opens));
+            assert!(w * h < 0.0, "one side gets larger while the other gets smaller");
+            for push in [w * 400.0, h * 400.0] {
+                let mut a = Animated::new(400.0);
+                a.push(t0, push);
+                a.go(t0, 400.0, s);
+                let far = (0..600).map(|ms| (a.value(t0 + Duration::from_millis(ms)) - 400.0).abs()).fold(0.0, f32::max);
+                assert!((1.0..12.0).contains(&far), "{far}");
+                assert_eq!(a.value(t0 + Duration::from_secs(2)), 400.0);
+            }
+        }
+        for m in [Motion { style: Style::Calm, ..m }, Motion { reduced: true, ..m }] {
+            assert_eq!((m.give(true), m.give(false)), ((0.0, 0.0), (0.0, 0.0)));
+            assert!(m.island(true).is_none_or(|s| s.overshoot() == 0.0) && m.drop(true).is_none_or(|s| s.overshoot() == 0.0));
+        }
+    }
     #[test]
     fn it_is_there_when_it_says_so() {
         let t0 = Instant::now();

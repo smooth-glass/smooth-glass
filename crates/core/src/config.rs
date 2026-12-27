@@ -105,6 +105,8 @@ pub enum Island {
     Wallpaper,
     Tray,
     ShowDesktop,
+    /// Puts the bar away. Not in the order: it has a corner of its own, and stays when the rest has left.
+    Tuck,
 }
 
 impl Island {
@@ -122,10 +124,11 @@ impl Island {
         Island::Wallpaper,
         Island::Tray,
         Island::ShowDesktop,
+        Island::Tuck,
     ];
     /// The pill and the apps are the bar itself; the rest can be switched off.
     pub fn fixed(self) -> bool {
-        matches!(self, Island::Pill | Island::Apps | Island::Status)
+        matches!(self, Island::Pill | Island::Apps | Island::Status | Island::Tuck)
     }
 }
 
@@ -162,6 +165,8 @@ pub struct General {
     pub welcomed: bool,
     /// Ask GitHub for new versions.
     pub updates: bool,
+    /// Write down what the program costs the computer.
+    pub diagnose: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -169,8 +174,12 @@ pub struct General {
 pub struct Look {
     pub theme: Theme,
     pub glass: Glass,
-    /// 0.3 (clear) – 0.95 (nearly solid).
-    pub tint: f32,
+    /// How far the background is blurred, 0–1.
+    pub blur: f32,
+    /// How much colour the glass itself has, 0 (none) – 1 (nearly solid).
+    pub shade: f32,
+    /// Glass turns light or dark after what is behind it.
+    pub adapt: bool,
     /// `#rrggbb`; empty follows the wallpaper.
     pub accent: String,
     pub font: String,
@@ -178,6 +187,11 @@ pub struct Look {
     pub speed: MotionSpeed,
     pub marquee: bool,
     pub album_colour: bool,
+    /// The glass shows what moves behind it as it moves.
+    pub live: bool,
+    /// Glass around the window in use. Another name than in the first trials, so that nobody has it on without having asked again.
+    #[serde(rename = "window_frame")]
+    pub frame: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -191,8 +205,12 @@ pub struct Bar {
     /// Open panels beside the bar without moving its islands.
     pub floating_panels: bool,
     pub hide: Hide,
-    /// Only while the bar never hides.
+    /// Only while the bar never hides. Otherwise it floats above the windows. It was called `reserve_space` when it was on
+    /// unless switched off, and every file has that written in it, chosen or not.
+    #[serde(rename = "keep_space")]
     pub reserve_space: bool,
+    /// Only while the bar never hides: a button that puts it away.
+    pub tuck: bool,
     /// App icon size in device-independent pixels.
     pub icon_size: f32,
     pub magnify: bool,
@@ -223,6 +241,10 @@ impl Bar {
 }
 
 impl Bar {
+    /// Is there a button that puts it away?
+    pub fn tucks(&self) -> bool {
+        self.tuck && self.hide == Hide::Never
+    }
     pub const ICON_SIZE_MIN: f32 = 16.0;
     pub const ICON_SIZE_MAX: f32 = 32.0;
 }
@@ -317,6 +339,7 @@ impl Default for General {
             week_starts_monday: true,
             welcomed: false,
             updates: true,
+            diagnose: false,
         }
     }
 }
@@ -325,13 +348,17 @@ impl Default for Look {
         Self {
             theme: Theme::Auto,
             glass: Glass::Live,
-            tint: 0.62,
+            blur: 0.5,
+            shade: 0.0,
+            adapt: true,
             accent: String::new(),
             font: String::new(),
             style: MotionStyle::Springy,
             speed: MotionSpeed::Normal,
             marquee: true,
             album_colour: true,
+            live: false,
+            frame: false,
         }
     }
 }
@@ -345,7 +372,8 @@ impl Default for Bar {
             apps_on: AppsOn::Everywhere,
             floating_panels: false,
             hide: Hide::Never,
-            reserve_space: true,
+            reserve_space: false,
+            tuck: true,
             icon_size: 26.0,
             magnify: true,
             middle_click_closes: false,
@@ -455,7 +483,9 @@ impl Config {
                 self.bar.order.insert(at.min(self.bar.order.len()), must);
             }
         }
-        self.look.tint = if self.look.tint.is_finite() { self.look.tint.clamp(0.3, 0.95) } else { 0.62 };
+        for (v, usual) in [(&mut self.look.blur, 0.5), (&mut self.look.shade, 0.0)] {
+            *v = if v.is_finite() { v.clamp(0.0, 1.0) } else { usual };
+        }
         self.bar.icon_size = if self.bar.icon_size.is_finite() { self.bar.icon_size.clamp(Bar::ICON_SIZE_MIN, Bar::ICON_SIZE_MAX).round() } else { 26.0 };
         if !matches!(self.look.accent.as_str(), "" | "windows") && Color::parse(&self.look.accent).is_none() {
             self.look.accent.clear();
@@ -521,6 +551,14 @@ mod tests {
         assert_eq!(c.bar.order.iter().filter(|i| **i == Island::Tray).count(), 1);
     }
     #[test]
+    fn the_bar_floats_until_told_otherwise() {
+        assert!(!Config::parse("[bar]\nreserve_space = true").bar.reserve_space);
+        let mut c = Config::default();
+        c.bar.reserve_space = true;
+        c.bar.tuck = false;
+        assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);
+    }
+    #[test]
     fn languages_round_trip() {
         for lang in ["auto", "en", "pl", "ru"] {
             let c = Config::parse(&format!("[general]\nlanguage = \"{lang}\"\n"));
@@ -531,8 +569,8 @@ mod tests {
     }
     #[test]
     fn one_bad_value_costs_one_value() {
-        let c = Config::parse("[look]\ntint = \"lots\"\nglass = \"solid\"\n[general]\nname = \"Ola\"\nsize = \"gigantic\"\n[bar]\norder = [\"cpu\", \"cpu\"]\n");
-        assert_eq!((c.look.glass, c.look.tint, c.general.name.as_str(), c.general.size), (Glass::Solid, 0.62, "Ola", Size::Normal));
+        let c = Config::parse("[look]\nblur = \"lots\"\nglass = \"solid\"\n[general]\nname = \"Ola\"\nsize = \"gigantic\"\n[bar]\norder = [\"cpu\", \"cpu\"]\n");
+        assert_eq!((c.look.glass, c.look.blur, c.general.name.as_str(), c.general.size), (Glass::Solid, 0.5, "Ola", Size::Normal));
         for must in [Island::Pill, Island::Apps, Island::Status] {
             assert_eq!(c.bar.order.iter().filter(|i| **i == must).count(), 1);
         }
@@ -554,8 +592,8 @@ mod tests {
     }
     #[test]
     fn values_are_clamped() {
-        let c = Config::parse("[look]\ntint = 9.0\naccent = \"red\"\n[alerts]\nseconds = 0\n");
-        assert_eq!((c.look.tint, c.look.accent.as_str(), c.alerts.seconds), (0.95, "", 2));
+        let c = Config::parse("[look]\nblur = 9.0\naccent = \"red\"\n[alerts]\nseconds = 0\n");
+        assert_eq!((c.look.blur, c.look.accent.as_str(), c.alerts.seconds), (1.0, "", 2));
         assert_eq!(Config::parse("[look]\naccent = \"windows\"\n").look.accent, "windows");
     }
 }

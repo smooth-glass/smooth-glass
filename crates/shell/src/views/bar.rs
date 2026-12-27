@@ -69,7 +69,10 @@ pub fn pill_height(st: &State) -> f32 {
 pub fn draw(ui: &mut Ui, i: Island) {
     let (st, ctx, c, h) = (ui.st, ui.ctx, ui.c, ui.p.area().h);
     let sh = ui.p.shared();
-    if let Some(whole) = whole(st, i) {
+    if let Some(mut whole) = whole(st, i) {
+        if i == Island::Tuck && st.tucked.contains(&ctx.monitor) {
+            whole.0 = tr("Bring the bar back").into();
+        }
         let a = ui.p.area();
         let s = ui.spot(a, &whole.0, a.h / 2.0, whole.1);
         s.alt = Act::Open(What::Menu(Menu::Bar));
@@ -78,7 +81,7 @@ pub fn draw(ui: &mut Ui, i: Island) {
         // Without words on it, it says them when pointed at.
         s.tip = match i {
             Island::Ai if st.cfg.ai.detail == Detail::Rings => Some(s.detail.clone()),
-            Island::ShowDesktop => Some(s.label.clone()),
+            Island::ShowDesktop | Island::Tuck => Some(s.label.clone()),
             _ => None,
         };
     }
@@ -140,6 +143,7 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
         Island::ScreenTime => w("Screen time"),
         Island::Wallpaper => w("Wallpaper"),
         Island::ShowDesktop => Some((super::settings::island_name(i).into(), Act::ShowDesktop)),
+        Island::Tuck => Some((super::settings::island_name(i).into(), Act::Tuck)),
         Island::Status | Island::Apps | Island::Tray => None,
     }
 }
@@ -268,6 +272,11 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
         Island::Apps => return apps(f, st, ctx),
         Island::Tray => return tray(f, st, ctx),
         Island::ShowDesktop => return f.add(H, |ui, r| ui.p.icon(g::SCREEN, r, 18.0, c.text)),
+        Island::Tuck => {
+            // It points to where the bar goes.
+            let down = (st.cfg.bar.edge == smooth_core::config::Edge::Bottom) != st.tucked.contains(&ctx.monitor);
+            return f.add(H, |ui, r| ui.p.icon(if down { g::DOWN } else { g::UP }, r, 13.0, c.text));
+        }
         Island::Status => {
             f.gap(6.0);
             let chunk = |f: &mut Flow, label: &str, detail: String, act: Act, draw: &mut dyn FnMut(&mut Flow)| {
@@ -541,8 +550,8 @@ pub fn greeting(st: &State) -> String {
     }
 }
 /// The colour of the album cover, if that is wanted and there is one.
-pub fn music_color(st: &State) -> Color {
-    st.cover.as_ref().and_then(|c| c.2).filter(|_| st.cfg.look.album_colour).unwrap_or(st.pal.accent)
+pub fn music_color(st: &State, c: &Palette) -> Color {
+    st.cover.as_ref().and_then(|c| c.2).filter(|_| st.cfg.look.album_colour).unwrap_or(c.accent)
 }
 
 /// Where the picture of a screenshot sits in the pill.
@@ -615,7 +624,7 @@ fn pill(f: &mut Flow, st: &State) {
                 }
             });
             f.gap(14.0);
-            f.add(26.0, |ui, r| ui.out.wave = Some((r.center(26.0, 20.0), music_color(st))));
+            f.add(26.0, |ui, r| ui.out.wave = Some((r.center(26.0, 20.0), music_color(st, &ui.c))));
             f.gap(16.0);
         }
         Pill::Timer => {

@@ -1,6 +1,6 @@
 //! Work done away from the interface: files, network, pictures. Each job sends its result back.
 use smooth_core::agents::Agent;
-use smooth_core::color::Color;
+use smooth_core::color::{Color, Palette};
 use smooth_core::date::{self, Date};
 use smooth_core::feeds::{self, Town, Weather};
 use smooth_core::i18n::tr;
@@ -8,6 +8,7 @@ use smooth_core::ics::{self, Event};
 use smooth_core::removal::Remove;
 use smooth_core::stash::{is_shot, Picture, StashKind};
 use smooth_core::usage::{self, Plan};
+use smooth_core::{optics, Rect};
 use smooth_platform as os;
 use smooth_platform::image::Pixels;
 use smooth_platform::util::{data_dir, hwnd, thread, to_local};
@@ -63,8 +64,19 @@ pub enum Msg {
     Updated(Result<(), String>),
     /// The threads of T3 Code, if they could be read.
     Agents(Option<Vec<Agent>>),
-    /// A small picture of the desktop, its colour, and blurred ones for glass, by screen.
+    /// A small picture of the desktop, its colour, and larger ones for glass, by screen.
     Wallpaper(Pixels, Option<Color>, Vec<(isize, Pixels)>),
+    /// The edge of a piece of glass, by the number it was asked for with.
+    Edge(u64, Pixels),
+    Behind(isize, Seen),
+    /// What is behind the bar of a screen can be shown as it moves, or no longer.
+    Live(isize, crate::live::Part, crate::live::State),
+    /// A small picture of what is behind that glass now.
+    Sampled(isize, crate::live::Part, Scenery),
+    /// Windows had to start the driver of the graphics card again while we were drawing on it.
+    CardLost,
+    /// Scenes, by their numbers, that have been blurred anew.
+    Softened(isize, Vec<(u64, Scenery)>),
     Wallpapers(Vec<String>),
     ChosenIcon(String, String),
     /// Colour under the pointer while picking; `true` when it was clicked.
@@ -510,21 +522,193 @@ fn codex(root: PathBuf, since: Option<i64>) -> Option<Plan> {
     })
 }
 
-/// `screens`: the ones that need a blurred picture, as id, x, y, width, height.
+/// A picture of a part of the screen, in its pixels.
+#[derive(Clone)]
+pub struct Scenery {
+    pub px: Arc<Pixels>,
+    /// The same, each more blurred than the one before, for the way from the rim to the middle of the glass.
+    pub steps: [Arc<Pixels>; 3],
+    /// The same as the middle of light and of dark glass shows it.
+    pub soft: [Arc<Pixels>; 2],
+    pub at: Rect,
+    /// The `Lens::blur` it was made with.
+    pub blur: f32,
+}
+/// How the glass shows what is behind it: how far it is blurred, in pixels, and with which colours.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Lens {
+    pub blur: f32,
+    /// For light glass and for dark.
+    pub pals: [Palette; 2],
+    /// The theme, and whether glass may differ from it where the other one is easier to read.
+    pub dark: bool,
+    pub adapt: bool,
+}
+impl Lens {
+    /// Blurred, a picture needs only a quarter of the pixels each way.
+    const LESS: f32 = 4.0;
+    pub fn new(st: &crate::state::State, scale: f32) -> Lens {
+        let look = &st.cfg.look;
+        let pals = [false, true].map(|dark| if dark == st.pal.dark { st.pal } else { Palette::new(dark, st.tone, look.shade) });
+        Lens { blur: (2.0 + 30.0 * look.blur) * scale, pals, dark: st.pal.dark, adapt: look.adapt }
+    }
+    pub fn theme(&self) -> Palette {
+        self.pals[self.dark as usize]
+    }
+    pub fn scenery(&self, px: Arc<Pixels>, at: Rect) -> Scenery {
+        let mut p = px.shrink((at.w / Self::LESS).ceil() as u32, (at.h / Self::LESS).ceil() as u32);
+        let full = (self.blur / Self::LESS).round().max(1.0) as usize;
+        let less = |part: f32| {
+            let mut p = p.clone();
+            p.blur((full as f32 / part).round().max(1.0) as usize);
+            Arc::new(p)
+        };
+        // Made smaller it is a little soft already. From there each is as many times as soft as the one before.
+        let steps = [Arc::new(p.clone()), less(6.0), less(2.4)];
+        p.blur(full);
+        let soft = self.pals.map(|pal| {
+            let bgra = p.bgra.as_chunks::<4>().0.iter().flat_map(|q| {
+                let c = optics::seen([q[0], q[1], q[2]].map(|v| v as f32 / 255.0), &pal).map(|v| (v * 255.0).round() as u8);
+                [c[0], c[1], c[2], 255]
+            });
+            Arc::new(Pixels { w: p.w, h: p.h, bgra: bgra.collect() })
+        });
+        Scenery { px, steps, soft, at, blur: self.blur }
+    }
+    /// The colours for glass that lies at `at` in front of this. `was`: the ones it has.
+    pub fn suit(&self, s: &Scenery, at: Rect, was: Option<&Palette>) -> Palette {
+        let tint = self.theme().tint.0;
+        let under = |c: Color, t: Color| c.mix(t.alpha(1.0), t.a);
+        let all = points(&s.px, s.at, at);
+        let n = all.len() as f32;
+        let (mut light, mut murk) = (0.0, 0.0);
+        for l in all.iter().map(|c| under(*c, tint).luminance()) {
+            light += l / n;
+            murk += (l < 0.08) as u8 as f32 / n;
+        }
+        let was_dark = was.map_or(self.dark, |w| w.dark);
+        let dark = if self.adapt { Palette::suits_dark(light, self.dark, was_dark) || !Palette::suits_light(murk, self.dark, was_dark) } else { self.dark };
+        let pal = self.pals[dark as usize];
+        let mut all = points(&s.soft[dark as usize], s.at, at);
+        for c in &mut all {
+            *c = under(*c, pal.tint.0);
+        }
+        let sum = all.iter().fold([0.0; 3], |a, c| [a[0] + c.r, a[1] + c.g, a[2] + c.b]);
+        all.sort_by(|a, b| a.luminance().total_cmp(&b.luminance()));
+        let worst = all[if dark { all.len() - 1 - all.len() / 50 } else { all.len() / 50 }];
+        let new = pal.over(Color { r: sum[0] / n, g: sum[1] / n, b: sum[2] / n, a: 1.0 }, worst);
+        was.filter(|w| !new.unlike(w)).copied().unwrap_or(new)
+    }
+}
+/// How bright a place is all over, to see whether anything moves there.
+pub fn lights(s: &Scenery, at: Rect) -> Vec<f32> {
+    points(&s.px, s.at, at).iter().map(|c| c.luminance()).collect()
+}
+/// Colours all over a part of a picture. `of`: what the picture shows, `at`: the part of it.
+fn points(p: &Pixels, of: Rect, at: Rect) -> Vec<Color> {
+    const N: (u32, u32) = (32, 12);
+    let to = |v: f32, max: u32| (v.max(0.0) as u32).min(max - 1);
+    let one = |i: u32| {
+        let x = (at.x + at.w * ((i % N.0) as f32 + 0.5) / N.0 as f32 - of.x) / of.w * p.w as f32;
+        let y = (at.y + at.h * ((i / N.0) as f32 + 0.5) / N.1 as f32 - of.y) / of.h * p.h as f32;
+        let k = ((to(y, p.h) * p.w + to(x, p.w)) * 4) as usize;
+        let c = |n: usize| p.bgra[k + n] as f32 / 255.0;
+        Color { r: c(2), g: c(1), b: c(0), a: 1.0 }
+    };
+    (0..N.0 * N.1).map(one).collect()
+}
+/// What came of a look past our own glass.
+pub enum Seen {
+    New(Scenery),
+    /// Nothing has changed since the last time.
+    Same,
+    /// Windows does not let us.
+    Nothing,
+}
+/// A piece of glass that lies still and wants to know what its edge looks like.
+pub struct Ask {
+    pub number: u64,
+    pub glass: Rect,
+    pub radius: f32,
+    pub scale: f32,
+    /// Half as sharp and four times as fast, for glass that is being moved.
+    pub quick: bool,
+    pub pal: Palette,
+    pub behind: Scenery,
+}
+pub fn picture(p: &Pixels, at: Rect) -> optics::Behind<'_> {
+    optics::Behind { w: p.w, h: p.h, bgra: &p.bgra, at }
+}
+/// Takes a few milliseconds, once, and then nothing until the glass has moved.
+pub fn edge(link: &Link, a: Ask) {
+    let link = link.clone();
+    thread("edge", move || {
+        link.send(Msg::Edge(a.number, a.paint()));
+    });
+}
+impl Ask {
+    pub fn paint(&self) -> Pixels {
+        let a = self;
+        let b = &a.behind;
+        let k = if a.quick { 0.5 } else { 1.0 };
+        let glass = a.glass.scale(k);
+        let bgra = optics::edge(
+            glass,
+            a.radius * k,
+            a.scale * k,
+            &[&b.px, &b.steps[0], &b.steps[1], &b.steps[2]].map(|p| picture(p, b.at.scale(k))),
+            &picture(&b.soft[a.pal.dark as usize], b.at.scale(k)),
+            &a.pal,
+        );
+        Pixels { w: glass.w.round() as u32, h: glass.h.round() as u32, bgra }
+    }
+}
+/// A place on a screen to look at without our own windows.
+pub struct Look {
+    pub monitor: isize,
+    pub ours: [isize; 2],
+    /// Where the screen is on the desktop, and the place in its pixels.
+    pub origin: (i32, i32),
+    pub at: Rect,
+    pub lens: Lens,
+    pub last: Option<Scenery>,
+}
+pub fn behind(link: &Link, l: Look) {
+    let link = link.clone();
+    thread("behind", move || {
+        let p = crate::win::without(l.ours, (l.origin.0 + l.at.x as i32, l.origin.1 + l.at.y as i32, l.at.w as i32, l.at.h as i32));
+        // As with the desktop picture, half the size will do.
+        let p = p.map(|p| p.shrink(p.w / 2, p.h / 2));
+        let seen = match p {
+            None => Seen::Nothing,
+            Some(p) if l.last.is_some_and(|b| b.at == l.at && b.px.bgra == p.bgra) => Seen::Same,
+            Some(p) => Seen::New(l.lens.scenery(Arc::new(p), l.at)),
+        };
+        link.send(Msg::Behind(l.monitor, seen));
+    });
+}
+
+/// Scenes that are blurred in another way than the glass is meant to be by now.
+pub struct Soften {
+    pub monitor: isize,
+    pub lens: Lens,
+    pub views: Vec<(u64, Arc<Pixels>, Rect)>,
+}
+pub fn soften(link: &Link, s: Soften) {
+    let link = link.clone();
+    thread("soften", move || link.send(Msg::Softened(s.monitor, s.views.into_iter().map(|(id, px, at)| (id, s.lens.scenery(px, at))).collect())));
+}
+
+/// `screens`: the ones with glass, as id, x, y, width, height.
 pub fn wallpaper(link: &Link, main: (i32, i32), screens: Vec<(isize, i32, i32, i32, i32)>) {
     let link = link.clone();
     thread("wallpaper", move || {
         let small = os::wallpaper::pixels(&os::wallpaper::current(main.0, main.1), 320, 180);
         let accent = smooth_core::color::accent(&small.rgba());
-        let blurred = screens
-            .into_iter()
-            .map(|(id, x, y, w, h)| {
-                let mut p = os::wallpaper::pixels(&os::wallpaper::current(x + w / 2, y + h / 2), (w / 8).max(1) as u32, (h / 8).max(1) as u32);
-                p.blur(9);
-                (id, p)
-            })
-            .collect();
-        link.send(Msg::Wallpaper(small, accent, blurred));
+        // Half the size is sharp enough for what is bent, and a quarter of the memory.
+        let sharp: Vec<_> =
+            screens.into_iter().map(|(id, x, y, w, h)| (id, os::wallpaper::pixels(&os::wallpaper::current(x + w / 2, y + h / 2), (w / 2).max(1) as u32, (h / 2).max(1) as u32))).collect();
+        link.send(Msg::Wallpaper(small, accent, sharp));
     });
 }
 
@@ -536,4 +720,44 @@ pub fn choose_icon(link: &Link, id: String) {
             link.send(Msg::ChosenIcon(id, p));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn lens(dark: bool) -> Lens {
+        Lens { blur: 17.0, pals: [false, true].map(|d| Palette::new(d, smooth_core::color::rgb(0x7aa2f7), 0.0)), dark, adapt: true }
+    }
+    #[test]
+    fn glass_takes_the_colours_that_can_be_read_where_it_is() {
+        // White on the left, nearly black on the right.
+        let (w, h) = (200u32, 100u32);
+        let bgra = (0..w * h).flat_map(|i| if i % w < 100 { [255; 4] } else { [30, 20, 20, 255] }).collect();
+        let all = smooth_core::rect(0.0, 0.0, 400.0, 200.0);
+        for theme in [true, false] {
+            let l = lens(theme);
+            let s = l.scenery(Arc::new(Pixels { w, h, bgra: Vec::clone(&bgra) }), all);
+            let white = l.suit(&s, smooth_core::rect(10.0, 20.0, 100.0, 60.0), None);
+            assert!(!white.dark && white.pale && white.halo.a == 0.0);
+            let black = l.suit(&s, smooth_core::rect(290.0, 20.0, 100.0, 60.0), Some(&white));
+            assert!(black.dark && black.halo.a == 0.0);
+            let fixed = Lens { adapt: false, ..l };
+            assert_eq!(fixed.suit(&s, smooth_core::rect(10.0, 20.0, 100.0, 60.0), None).dark, theme);
+        }
+    }
+    #[test]
+    fn what_is_behind_is_really_blurred_and_keeps_its_colour() {
+        // Thin black and orange stripes over a whole screen, at half its size as always.
+        let (w, h) = (960u32, 540u32);
+        let bgra = (0..w * h).flat_map(|i| if i % w / 4 % 2 == 0 { [0, 0, 0, 255] } else { [0, 128, 255, 255] }).collect();
+        let t = std::time::Instant::now();
+        let s = lens(true).scenery(Arc::new(Pixels { w, h, bgra }), smooth_core::rect(0.0, 0.0, 1920.0, 1080.0));
+        println!("a whole screen: {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
+        let soft = &s.soft[1];
+        assert_eq!((soft.w, soft.h), (480, 270));
+        let row = &soft.bgra[135 * 480 * 4..][100 * 4..200 * 4];
+        let red: Vec<u8> = row.as_chunks::<4>().0.iter().map(|p| p[2]).collect();
+        assert!(red.iter().max().unwrap() - red.iter().min().unwrap() < 8, "{red:?}");
+        assert!(row[2] > 110 && row[0] < 20, "not grey: {:?}", &row[..4]);
+    }
 }

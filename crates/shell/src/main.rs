@@ -2,14 +2,18 @@
 mod acts;
 mod app;
 mod clips;
+mod diag;
 mod drop;
+mod frame;
 mod guard;
 mod icons;
 mod input;
 mod install;
 mod jobs;
 mod layout;
+mod live;
 mod overlay;
+mod pace;
 mod pick;
 mod render;
 mod search;
@@ -27,13 +31,15 @@ use std::time::{Duration, Instant};
 use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 use windows::Win32::UI::HiDpi::*;
 
-const HELP: &str = "smooth [option]
+const HELP: &str = "smooth-glass [option]
   (nothing)     start, or open the settings of the running copy
   --try         start beside the Windows taskbar: nothing is hidden, no keys are taken
   --quit        end the running copy
   --restore     bring the Windows taskbar back
   --install     copy to your programs, with a shortcut
   --uninstall   remove that copy
+  --measure name seconds [panel]
+                write down what the running copy costs while a window moves behind it
   --version";
 
 /// How long to wait for Explorer where there is nothing else to do.
@@ -76,6 +82,7 @@ fn main() {
         "--install" => end(install::install()),
         "--uninstall" => end(install::uninstall()),
         "--claude-statusline" => install::claude_line(),
+        "--measure" => diag::measure(arg(1), arg(2).parse().unwrap_or(15), arg(3) == "panel"),
         "--version" => println!("{} {}", smooth_core::APP, env!("CARGO_PKG_VERSION")),
         "--help" | "-h" | "/?" => println!("{HELP}"),
         other => {
@@ -96,8 +103,8 @@ fn run(trial: bool) {
         }
     }
     let var = |k: &str| std::env::var(k).ok();
-    let screens = var("SMOOTH_SCREEN").map_or(0, |s| s.split(',').filter_map(|n| n.trim().parse::<u32>().ok()).filter(|n| *n < 32).fold(0, |bits, n| bits | 1 << n));
-    let how = app::Run { trial, hands_off: var("SMOOTH_TEST").is_some(), screens };
+    let screens = var("SMOOTH_GLASS_SCREEN").map_or(0, |s| s.split(',').filter_map(|n| n.trim().parse::<u32>().ok()).filter(|n| *n < 32).fold(0, |bits, n| bits | 1 << n));
+    let how = app::Run { trial, hands_off: var("SMOOTH_GLASS_TEST").is_some(), screens };
     if !trial {
         // A copy that did not end properly may have left the taskbar hidden.
         taskbar::give_back(PATIENCE);

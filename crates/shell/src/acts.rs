@@ -26,6 +26,17 @@ pub struct At {
 }
 
 impl App {
+    /// Put the bar of a screen away, or bring it back.
+    fn tuck(&mut self, monitor: isize) {
+        self.close(false);
+        let t = &mut self.st.tucked;
+        match t.iter().position(|m| *m == monitor) {
+            Some(i) => _ = t.remove(i),
+            None => t.push(monitor),
+        }
+        self.dirty |= topic::VIEW;
+        self.look_around();
+    }
     pub fn show_desktop(&mut self) {
         self.close(false);
         if !taskbar::toggle_desktop() {
@@ -129,6 +140,7 @@ impl App {
                 wins::activate(h);
             }
             Act::ShowDesktop => self.show_desktop(),
+            Act::Tuck => self.tuck(at.monitor),
             Act::CloseWindow(h) => {
                 wins::close(h);
                 self.st.wins.retain(|x| x.hwnd != h);
@@ -404,6 +416,13 @@ impl App {
                     self.st.update.stage = Stage::Fetching(0.0);
                     self.dirty |= topic::UPDATE;
                     crate::update::fetch(&self.link, r, self.run.trial);
+                }
+            }
+            Act::NightLight => {
+                if self.night_light.click(smooth_platform::night_light::active()).is_none() {
+                    self.no_night_light();
+                } else if !self.night_light.busy() {
+                    self.later(Tick::NightLight, 150);
                 }
             }
             Act::ColorPicker => {

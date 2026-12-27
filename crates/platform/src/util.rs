@@ -35,9 +35,9 @@ pub fn take(p: PWSTR) -> String {
     }
 }
 
-/// `%LOCALAPPDATA%\Smooth`, or `SMOOTH_HOME` for tests and portable use.
+/// `%LOCALAPPDATA%\Smooth Glass`, or `SMOOTH_GLASS_HOME` for tests and portable use.
 pub fn data_dir() -> PathBuf {
-    if let Some(p) = std::env::var_os("SMOOTH_HOME") {
+    if let Some(p) = std::env::var_os("SMOOTH_GLASS_HOME") {
         return p.into();
     }
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
@@ -156,6 +156,11 @@ pub struct SystemLook {
 fn ui_language() -> String {
     language_name(unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() })
 }
+fn region() -> String {
+    let mut name = [0u16; 85];
+    unsafe { windows::Win32::Globalization::GetUserDefaultLocaleName(&mut name) };
+    text(&name)
+}
 fn language_name(id: u16) -> String {
     let mut name = [0u16; 85];
     unsafe { windows::Win32::Globalization::LCIDToLocaleName(id as u32, Some(&mut name), 0) };
@@ -178,7 +183,11 @@ pub fn system_look() -> SystemLook {
             transparency: reg_u32(HKEY_CURRENT_USER, P, "EnableTransparency") != Some(0),
             animations: anim.as_bool(),
             h24,
-            language: smooth_core::i18n::detect(&ui_language()),
+            // The language of Windows counts. Only Spanish is also taken from the region, when Windows is in none of the others.
+            language: match smooth_core::i18n::detect(&ui_language()) {
+                "en" if region().starts_with("es") => "es",
+                l => l,
+            },
             // Kept as 0xaabbggrr.
             accent: reg_u32(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\DWM", "AccentColor").map(|c| c.swap_bytes() >> 8),
         }

@@ -1,21 +1,27 @@
 //! One screen: its two windows, the islands and whatever is open above them.
 use crate::clips::Flight;
+use crate::jobs::{self, Ask, Look, Scenery, Seen};
 use crate::layout;
+use crate::live::{self, Live, Part};
 use crate::state::*;
-use crate::surface::{px, Cx, Place, Surface};
+use crate::surface::{px, Curve, Cx, Place, Surface, View};
 use crate::ui::{Ctx, Spot};
 use crate::views;
 use crate::win;
 use smooth_compose::parts::{Frame, Lens};
 use smooth_compose::play::{Away, Carrier, Held, Touch};
 use smooth_compose::{Backdrop, Bitmap, Gfx, GlassStyle, Layer, Thumbs};
+use smooth_core::color::Palette;
 use smooth_core::config::{Edge, Island};
 use smooth_core::{rect, Rect};
 use smooth_motion::Motion;
+use smooth_platform::image::Pixels;
 use smooth_platform::taskbar::Strip;
 use smooth_platform::util::Monitor;
 use smooth_platform::wins::Landing;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
@@ -71,6 +77,10 @@ pub enum Side {
     Here,
     /// Only the pill, because it has something to say.
     Pill,
+    /// Put away by hand: only the button that brings it back.
+    Corner,
+    /// That button, and the pill because it has something to say.
+    CornerPill,
     /// Nothing of it, but there is a panel in the middle of the screen.
     Panel,
     /// Nothing at all, and the window is gone too.
@@ -82,6 +92,8 @@ pub enum Side {
 pub struct Scene {
     /// The bar is not wanted right now.
     pub away: bool,
+    /// Because it was put away by hand, and not for something that is full screen.
+    pub tucked: bool,
     /// The pointer called it back.
     pub revealed: bool,
     /// Something belonging to the bar is open.
@@ -93,6 +105,13 @@ impl Side {
     pub fn of(s: Scene) -> Side {
         match s {
             _ if !s.away || s.revealed || s.used => Side::Here,
+            _ if s.tucked => {
+                if s.news {
+                    Side::CornerPill
+                } else {
+                    Side::Corner
+                }
+            }
             _ if s.news => Side::Pill,
             _ if s.middle => Side::Panel,
             _ => Side::Gone,
@@ -102,6 +121,8 @@ impl Side {
         match self {
             Side::Here => true,
             Side::Pill => i == Island::Pill,
+            Side::Corner => i == Island::Tuck,
+            Side::CornerPill => matches!(i, Island::Pill | Island::Tuck),
             Side::Panel | Side::Gone => false,
         }
     }
@@ -142,7 +163,45 @@ pub struct Overlay {
     panels: ContainerVisual,
     touch: Touch,
     style: GlassStyle,
-    wall: Option<Layer>,
+    /// The desktop picture. None without transparency.
+    scenery: Option<Rc<View>>,
+    /// The glass is to show the desktop picture and nothing else.
+    still: bool,
+    /// Where the windows on this screen are, in its pixels.
+    windows: Vec<Rect>,
+    /// How the glass shows what is behind it.
+    eye: jobs::Lens,
+    pub asks: Vec<Ask>,
+    pub soften: Option<jobs::Soften>,
+    /// Scenes are being blurred anew.
+    softening: bool,
+    /// Until when somebody is likely to go on moving the slider of the blur or the tint.
+    tuning: Option<Instant>,
+    /// What was behind the glass at the last look.
+    live: Gaze,
+    /// The same for the strip the bar is in, all along the screen. A panel does not keep the bar from being looked at.
+    strip_live: Gaze,
+    /// Who shows what is behind the glass as it moves, what was asked for last, and what came of it for each part.
+    follower: Option<Live>,
+    asked_for: Option<live::Scene>,
+    fluid: [Fluid; 2],
+    /// The desktop with its icons, as far as it has been seen, and the picture it was made from.
+    desk: Option<(Arc<Pixels>, Arc<Pixels>)>,
+    /// Where to look next, and for which of the two an answer is still to come. Never both at once: the end of one look would
+    /// bring our windows back into the picture of the other.
+    pub look: Option<Look>,
+    looking: Option<Part>,
+    /// How long the last look took. They keep the whole desktop waiting, so there have to be long pauses between them.
+    took: Duration,
+    /// Windows come, go or move, so look quickly until then.
+    busy: Option<Instant>,
+    /// Windows does not let us look past our own glass.
+    blind: bool,
+    /// Where the settings have been put, and whether they are being held.
+    sheet_at: Option<(f32, f32)>,
+    held_sheet: bool,
+    /// There has been a look since they were taken hold of.
+    fresh: bool,
     lens: Lens,
     thumbs: Thumbs,
     thumbs_at: Option<Instant>,
@@ -175,8 +234,18 @@ pub struct Overlay {
     /// Something is full screen here, and the edge belongs to it.
     kept_off: bool,
     hide_at: Option<Instant>,
+    /// When the last of what has stepped aside is out of sight.
+    clear_at: Option<Instant>,
 }
 
+/// Glass further than this from where it is going does without moving pictures, in units of the interface, and how often to see
+/// whether it has arrived.
+const FAR: f32 = 10.0;
+const CHECK: Duration = Duration::from_millis(16);
+fn far(s: &Surface, now: Instant, scale: f32) -> bool {
+    let (is, will) = (s.glass.shape(now).rect, s.glass.target().rect);
+    [is.x - will.x, is.y - will.y, is.right() - will.right(), is.bottom() - will.bottom()].iter().any(|d| d.abs() > FAR * scale)
+}
 impl Overlay {
     pub fn new(gfx: &Rc<Gfx>, st: &State, m: &Monitor) -> Result<Overlay> {
         let (show, input) = win::pair(m.x, m.y, m.w, m.h)?;
@@ -211,7 +280,28 @@ impl Overlay {
             panels,
             touch,
             style: GlassStyle::new(gfx, Backdrop::Solid, scale, Self::shadow(st))?,
-            wall: None,
+            scenery: None,
+            still: false,
+            windows: vec![],
+            eye: jobs::Lens::new(st, scale),
+            asks: vec![],
+            soften: None,
+            softening: false,
+            tuning: None,
+            live: Gaze::default(),
+            strip_live: Gaze::default(),
+            follower: None,
+            asked_for: None,
+            fluid: [Fluid::Cannot, Fluid::Cannot],
+            desk: None,
+            look: None,
+            looking: None,
+            took: Duration::ZERO,
+            busy: None,
+            blind: false,
+            sheet_at: None,
+            held_sheet: false,
+            fresh: false,
             lens: Lens::new(gfx)?,
             thumbs: Thumbs::new(show),
             thumbs_at: None,
@@ -236,6 +326,7 @@ impl Overlay {
             unseen: false,
             kept_off: false,
             hide_at: None,
+            clear_at: None,
         };
         win::visible(show, true);
         win::visible(input, true);
@@ -245,7 +336,7 @@ impl Overlay {
         if st.pal.dark {
             1.0
         } else {
-            0.55
+            0.7
         }
     }
     /// Pixels of the window as units of the interface.
@@ -257,27 +348,79 @@ impl Overlay {
         self.point(sx - self.m.x, sy - self.m.y)
     }
 
-    /// Glass made of a blurred picture of the wallpaper; `None` for live blur or a plain colour.
-    pub fn restyle(&mut self, st: &State, motion: Motion, solid: bool, wall: Option<&Rc<Bitmap>>) -> Result<()> {
-        let backdrop = match wall {
-            _ if solid => Backdrop::Solid,
-            Some(b) => {
-                let l = self.gfx.layer()?;
-                l.paint(b.w as f32, b.h as f32, 1.0, |p| p.image(b, p.area(), 0.0, 1.0))?;
-                l.stretch()?;
-                let brush = l.brush().cast()?;
-                self.wall = Some(l);
-                Backdrop::Wallpaper(brush)
-            }
-            None => Backdrop::Live,
-        };
-        self.style = GlassStyle::new(&self.gfx, backdrop, self.scale, Self::shadow(st))?;
-        let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
+    fn sight(&self) -> Sight {
+        Sight { wall: self.scenery.clone(), live: self.live.view.clone(), strip: self.strip_live.view.clone(), still: self.still, eye: self.eye }
+    }
+    /// `sharp`: the desktop picture. `still`: show that and nothing else in the glass.
+    pub fn restyle(&mut self, st: &State, motion: Motion, solid: bool, still: bool, sharp: Option<&Arc<Pixels>>) -> Result<()> {
+        (self.eye, self.still) = (jobs::Lens::new(st, self.scale), still);
+        let (lens, gfx) = (self.eye, self.gfx.clone());
+        let all = rect(0.0, 0.0, self.m.w as f32, self.m.h as f32);
+        // Blurring takes a while, so what is right already stays.
+        let right = |v: &Rc<View>| v.scenery.blur == lens.blur && !v.soft.iter().any(|l| l.stale());
+        let was = self.scenery.take();
+        self.scenery = sharp.filter(|_| !solid).and_then(|p| match was {
+            Some(v) if right(&v) && Arc::ptr_eq(&v.scenery.px, p) => Some(v),
+            _ => scene(&gfx, lens.scenery(p.clone(), all)).ok(),
+        });
+        // The other pictures show the right thing, but may be blurred in the old way.
+        let again = |s: &mut Option<Rc<View>>| *s = s.take().and_then(|s| if right(&s) { Some(s) } else { scene(&gfx, lens.scenery(s.scenery.px.clone(), s.scenery.at)).ok() });
+        again(&mut self.live.view);
+        again(&mut self.strip_live.view);
         for s in self.bar.iter_mut().map(|b| &mut b.1).chain([&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.tip, &mut self.cargo].into_iter().flatten()) {
+            again(&mut s.curve.shot);
+            again(&mut s.curve.kept);
+        }
+        let backdrop = if solid { Backdrop::Solid } else { Backdrop::Clear };
+        self.style = GlassStyle::new(&self.gfx, backdrop, self.scale, Self::shadow(st))?;
+        let sight = self.sight();
+        let cx = Cx { gfx: &self.gfx, st, pal: st.pal, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
+        for s in self.bar.iter_mut().map(|b| &mut b.1).chain([&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.tip, &mut self.cargo].into_iter().flatten()) {
+            (s.pal, s.better) = (sight.suit(&s.what, &s.curve, px(s.rect, self.scale), None), None);
             s.redo(&cx, &self.style)?;
         }
         self.target = None;
         Ok(())
+    }
+
+    /// Another blur or tint, and nothing else. Nothing has to be painted for that, so it can follow a slider: the tint is a brush
+    /// of the glass, and the scenes are blurred anew beside all this, as fast as that goes (`curves`).
+    pub fn tune(&mut self, st: &State) {
+        self.eye = jobs::Lens::new(st, self.scale);
+        self.tuning = Some(Instant::now() + Duration::from_millis(200));
+        let pals = self.eye.pals;
+        for s in self.bar.iter_mut().map(|b| &mut b.1).chain([&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.tip, &mut self.cargo].into_iter().flatten()) {
+            s.pal.tint = pals[s.pal.dark as usize].tint;
+            (s.judged, s.better) = (None, None);
+            let _ = s.glass.tinge(&s.pal);
+        }
+    }
+    /// Which scenes are not blurred as they should be. The desktop has to wait while others are to be seen.
+    fn seek_softer(&mut self, tuning: bool) {
+        if self.softening {
+            return;
+        }
+        let glass = self.bar.iter().map(|b| &b.1).chain([&self.pop, &self.sheet, &self.menu, &self.tip, &self.cargo].into_iter().flatten());
+        let wall = self.scenery.as_ref().filter(|_| self.still || !tuning);
+        let all = wall.into_iter().chain(&self.live.view).chain(&self.strip_live.view).chain(glass.flat_map(|s| s.curve.shot.iter().chain(&s.curve.kept)));
+        let mut views: Vec<_> = all.filter(|v| v.scenery.blur != self.eye.blur).map(|v| (v.id, v.scenery.px.clone(), v.scenery.at)).collect();
+        views.sort_by_key(|v| v.0);
+        views.dedup_by_key(|v| v.0);
+        if !views.is_empty() {
+            self.softening = true;
+            self.soften = Some(jobs::Soften { monitor: self.m.id, lens: self.eye, views });
+        }
+    }
+    pub fn softened(&mut self, new: Vec<(u64, Scenery)>) {
+        self.softening = false;
+        let new: Vec<_> = new.into_iter().filter_map(|(id, s)| Some((id, scene(&self.gfx, s).ok()?))).collect();
+        let glass = self.bar.iter_mut().map(|b| &mut b.1).chain([&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.tip, &mut self.cargo].into_iter().flatten());
+        let all = [&mut self.scenery, &mut self.live.view, &mut self.strip_live.view].into_iter().chain(glass.flat_map(|s| [&mut s.curve.shot, &mut s.curve.kept]));
+        for v in all.flatten() {
+            if let Some((_, n)) = new.iter().find(|n| n.0 == v.id) {
+                *v = n.clone();
+            }
+        }
     }
 
     /// Keep maximised windows off the bar.
@@ -343,9 +486,12 @@ impl Overlay {
                 p.1.x = x - p.1.w / 2.0;
             }
         }
+        // What a panel is going to cover can only be looked at before it is there.
+        let shoot = self.shoot(self.side);
+        let sight = self.sight();
         let bottom = st.cfg.bar.edge == Edge::Bottom;
         let edge = if bottom { (0.5, 1.0) } else { (0.5, 0.0) };
-        let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
+        let cx = Cx { gfx: &self.gfx, st, pal: st.pal, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
         let size = (self.m.w as f32, self.m.h as f32);
         let first = self.bar.is_empty();
         let unseen = std::mem::take(&mut self.unseen);
@@ -358,13 +504,32 @@ impl Overlay {
                     let (_, mut s) = old.remove(k);
                     let held = shown.held.is_some_and(|h| h.0 == *i);
                     let opens = matches!(s.what, What::Island(_)) && !matches!(what, What::Island(_));
-                    // Growing swings a little, going back does not.
+                    let closes = !matches!(s.what, What::Island(_)) && matches!(what, What::Island(_));
+                    // Growing swings a little, going back hardly.
                     let spring = match panel {
                         _ if held || unseen => None,
+                        _ if opens || closes => motion.island(opens),
                         None if r.w <= s.rect.w && r.h <= s.rect.h => motion.retreat(),
                         _ => motion.panel(),
                     };
+                    if opens {
+                        s.curve.shot = shoot.at(*r, false).and_then(|p| scene(&self.gfx, p).ok());
+                    } else if matches!(what, What::Island(_)) {
+                        s.curve.shot = None;
+                    }
+                    // A page of another size may reach beyond what was seen before it opened.
+                    if !opens && !matches!(what, What::Island(_)) && !sight.knows(&what, &s.curve, px(*r, self.scale)) {
+                        s.curve.shot = shoot.at(*r, false).and_then(|p| scene(&self.gfx, p).ok());
+                    }
+                    if opens || (s.what != what && matches!(what, What::Island(_))) {
+                        s.pal = sight.suit(&what, &s.curve, px(*r, self.scale), Some(&s.pal));
+                        s.glass.style(&self.style, &s.pal)?;
+                        (s.judged, s.better) = (None, None);
+                    }
                     s.update(&cx, &what, *r, dirty, spring)?;
+                    if opens || closes {
+                        s.glass.give(motion.give(opens), spring)?;
+                    }
                     if opens || held {
                         s.glass.lift(0.0, motion.feedback())?;
                         // Panels lie above the other islands.
@@ -379,7 +544,8 @@ impl Overlay {
                     self.bar.push((*i, s));
                 }
                 None => {
-                    let s = Surface::new(&cx, &self.style, size, &what, *r, edge)?;
+                    let pal = sight.suit(&what, &Curve::default(), px(*r, self.scale), None);
+                    let s = Surface::new(&cx.on(pal), &self.style, size, &what, *r, edge)?;
                     let c = Carrier::new(&self.gfx, &s.glass)?;
                     self.bars.Children()?.InsertAtTop(&c.visual)?;
                     if first || !self.side.shows(*i) {
@@ -402,14 +568,16 @@ impl Overlay {
         if first {
             self.carry(st, motion, None, |i| self.side.shows(i).then_some(true));
         }
-        let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
+        let cx = Cx { gfx: &self.gfx, st, pal: st.pal, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
 
         // What floats: at most one popover, one sheet, one menu, one tooltip.
         let floating = |p: &Option<Panel>, sheet: bool| p.clone().filter(|p| grown.is_none() && in_the_middle(&p.what) == sheet);
         let apps = places.iter().find(|i| i.0 == Island::Apps && st.cfg.bar.magnify).map(|i| i.1);
+        let sheet_at = self.sheet_at;
         let rect_of = |p: &Panel| {
             let s = views::size(st, &sh, cx.ctx, &p.what);
             match &p.what {
+                What::Settings(_) if sheet_at.is_some() => layout::within(cx.ctx, sheet_at.unwrap(), s),
                 w if in_the_middle(w) => layout::middle(cx.ctx, s),
                 What::Menu(_) => layout::at(st, cx.ctx, p.from.x, p.from.y, s),
                 // Magnified apps reach above the bar.
@@ -424,13 +592,20 @@ impl Overlay {
                 (Some(s), Some(p)) => {
                     let r = rect_of(&p);
                     let jump = matches!(p.what, What::Menu(_)) && s.what != p.what;
+                    if !sight.knows(&p.what, &s.curve, px(r, self.scale)) {
+                        s.curve.shot = shoot.at(r, panel.is_some() && matches!(p.what, What::Menu(_) | What::Tip(_))).and_then(|p| scene(&self.gfx, p).ok());
+                    }
                     // From one app to the next the pointer is waiting for the pictures.
                     let quick = s.what == p.what || matches!((&s.what, &p.what), (What::Windows(_), What::Windows(_)));
                     s.update(&cx, &p.what, r, dirty, if jump { None } else { motion.follow().filter(|_| quick).or(motion.panel()) })?;
                 }
                 (None, Some(p)) => {
                     let r = rect_of(&p);
-                    let s = Surface::new(&cx, &self.style, size, &p.what, r, anchor)?;
+                    let shot = shoot.at(r, panel.is_some() && matches!(p.what, What::Menu(_) | What::Tip(_))).and_then(|p| scene(&self.gfx, p).ok());
+                    let curve = Curve { shot, ..Default::default() };
+                    let pal = sight.suit(&p.what, &curve, px(r, self.scale), None);
+                    let mut s = Surface::new(&cx.on(pal), &self.style, size, &p.what, r, anchor)?;
+                    s.curve = curve;
                     self.panels.Children()?.InsertAtTop(&s.glass.root)?;
                     let at = match &p.what {
                         What::Menu(_) => (p.from.x, p.from.y),
@@ -457,6 +632,442 @@ impl Overlay {
         Ok(())
     }
 
+    /// Take note of where the windows are. Cheap enough for every look around.
+    pub fn note_windows(&mut self, st: &State) {
+        let (id, x, y) = (self.m.id, self.m.x as f32, self.m.y as f32);
+        let windows: Vec<Rect> = st.wins.iter().filter(|w| !w.minimized).filter_map(|w| smooth_platform::wins::seen(w.hwnd, id)).map(|r| r.offset(-x, -y)).collect();
+        if windows == self.windows {
+            return;
+        }
+        let ours = [Some(self.strip_at_edge()), self.panel_at().map(|p| p.0)];
+        let near = |all: &[Rect]| all.iter().filter(|w| ours.iter().flatten().any(|o| meet(**w, *o))).copied().collect::<Vec<_>>();
+        let other = near(&windows) != near(&self.windows);
+        self.windows = windows;
+        if other {
+            self.stir(Instant::now());
+        }
+    }
+    /// Something is happening with the windows: look at once, and quickly for as long as they may be gliding about.
+    pub fn stir(&mut self, now: Instant) {
+        self.busy = Some(now + Duration::from_millis(900));
+        self.moved();
+        self.blind = false;
+        for g in [&mut self.live, &mut self.strip_live] {
+            g.pause = SOON;
+            g.again = true;
+        }
+    }
+    /// The strip along the edge where the bar is, in pixels, with what its glass bends into view.
+    fn strip_at_edge(&self) -> Rect {
+        let (w, h) = (self.m.w as f32, self.m.h as f32);
+        let high = ((layout::STRIP + 70.0) * self.scale).ceil().min(h);
+        let bottom = self.bar.iter().filter(|b| matches!(b.1.what, What::Island(_))).all(|b| b.1.rect.cy() * self.scale > h / 2.0);
+        rect(0.0, if bottom { h - high } else { 0.0 }, w, high)
+    }
+    /// The panel that is open.
+    fn panel(&self) -> Option<&Surface> {
+        self.bar.iter().map(|b| &b.1).chain([&self.pop, &self.sheet].into_iter().flatten()).filter(|s| !matches!(s.what, What::Island(_))).last()
+    }
+    /// The same, in pixels, and how long it is still on its way there.
+    fn panel_at(&self) -> Option<(Rect, Duration)> {
+        self.panel().map(|s| (px(s.rect, self.scale), s.glass.left(Instant::now())))
+    }
+    /// Look past our glass: often while something happens there, then less and less, and more widely while a panel is being
+    /// moved. Returns when to look again. Over the bare desktop the bar stops looking until something happens to the windows.
+    fn look_behind(&mut self, now: Instant) -> Option<Instant> {
+        const LONGEST: Duration = Duration::from_secs(2);
+        if self.still || self.blind {
+            (self.live, self.strip_live) = Default::default();
+            return None;
+        }
+        let all = rect(0.0, 0.0, self.m.w as f32, self.m.h as f32);
+        self.busy = self.busy.filter(|t| *t > now);
+        let busy = self.busy.is_some();
+        // A look hides our glass from the picture and brings it back, and for that the whole desktop is put together anew. It must
+        // stay rare, on a slow computer most of all.
+        let least = (self.took * 12).max(Duration::from_secs(1));
+        let pause = |g: &Gaze| if busy { least } else { g.pause.max(least).min(LONGEST) };
+        // Where the pictures move by themselves nobody has to look, but once after something has happened: that shows the icons
+        // of the desktop, which are in no window.
+        let covered = |at: Rect| self.windows.iter().any(|w| meet(*w, at));
+        let bare = |at: Rect| !self.windows.iter().any(|w| holds(*w, at));
+        let rests = |p: Part, g: &Gaze, at: Rect| match self.fluid[p as usize] {
+            Fluid::On(..) => !g.again || busy || !bare(at),
+            _ => false,
+        };
+        let mut wanted: Vec<(Part, Rect, Instant)> = vec![];
+        match self.panel_at() {
+            None => self.live = Gaze::default(),
+            Some((r, left)) => {
+                let r = r.inset(-40.0 * self.scale, -40.0 * self.scale);
+                let (x, y) = (r.x.max(0.0).floor(), r.y.max(0.0).floor());
+                let at = if self.held_sheet { all } else { rect(x, y, r.right().min(all.w).ceil() - x, r.bottom().min(all.h).ceil() - y) };
+                let known = self.live.knows(at);
+                // One wide look is enough for as long as it is held.
+                if !(self.held_sheet && known && self.fresh) {
+                    // The picture from before it opened serves until it has arrived.
+                    let due = match self.live.when {
+                        Some(t) if known && !self.held_sheet => t + pause(&self.live),
+                        _ => now + if self.held_sheet { Duration::ZERO } else { left },
+                    };
+                    let done = known && !busy && !covered(at) && self.live.pause >= LONGEST;
+                    if self.held_sheet || !done && !rests(Part::Panel, &self.live, at) {
+                        wanted.push((Part::Panel, at, due));
+                    }
+                }
+            }
+        }
+        if Island::ALL.iter().any(|i| self.side.shows(*i)) {
+            let at = self.strip_at_edge();
+            let g = &self.strip_live;
+            match g.when {
+                Some(_) if g.knows(at) && !busy && !covered(at) && g.pause >= LONGEST => {}
+                Some(_) if g.knows(at) && rests(Part::Bar, g, at) => {}
+                Some(t) if g.knows(at) => wanted.push((Part::Bar, at, t + pause(g))),
+                _ => wanted.push((Part::Bar, at, now)),
+            }
+        }
+        if self.looking.is_some() {
+            return None;
+        }
+        let (part, at, due) = wanted.into_iter().min_by_key(|w| w.2)?;
+        if due > now {
+            return Some(due);
+        }
+        self.looking = Some(part);
+        let lens = self.eye;
+        let g = self.gaze(part);
+        (g.when, g.again) = (Some(now), false);
+        let last = g.view.as_ref().map(|l| l.scenery.clone());
+        self.look = Some(Look { monitor: self.m.id, ours: [self.show, self.input], origin: (self.m.x, self.m.y), at, lens, last });
+        None
+    }
+    fn gaze(&mut self, p: Part) -> &mut Gaze {
+        match p {
+            Part::Panel => &mut self.live,
+            Part::Bar => &mut self.strip_live,
+        }
+    }
+    /// The answer.
+    pub fn looked(&mut self, seen: Seen) {
+        let Some(part) = self.looking.take() else { return };
+        if part == Part::Panel {
+            self.fresh = true;
+        }
+        self.blind = matches!(seen, Seen::Nothing);
+        let (gfx, busy) = (self.gfx.clone(), self.busy.is_some());
+        if let Some(t) = self.gaze(part).when {
+            self.took = t.elapsed();
+        }
+        if let Seen::New(s) = &seen {
+            self.learn(s);
+        }
+        let g = self.gaze(part);
+        g.pause = match seen {
+            Seen::New(s) => {
+                g.view = scene(&gfx, s).ok();
+                SOON
+            }
+            _ if busy => SOON,
+            _ => (g.pause * 2).max(SOON),
+        };
+    }
+    /// What is behind that glass now, from whoever shows it moving. No look at the screen was needed for it.
+    pub fn sampled(&mut self, part: Part, s: Scenery) {
+        if s.blur == self.eye.blur {
+            let v = scene(&self.gfx, s).ok();
+            let g = self.gaze(part);
+            (g.view, g.when) = (v, Some(Instant::now()));
+        }
+    }
+    /// Remember how the desktop looks where no window is: the icons are not in the picture it is made from.
+    fn learn(&mut self, s: &Scenery) {
+        let Some(wall) = self.scenery.as_ref().map(|v| v.scenery.px.clone()) else { return };
+        if self.desk.as_ref().is_none_or(|d| !Arc::ptr_eq(&d.0, &wall)) {
+            self.desk = Some((wall.clone(), wall));
+        }
+        // With their shadows.
+        let more = -24.0 * self.scale;
+        let windows: Vec<Rect> = self.windows.iter().map(|w| w.inset(more, more)).collect();
+        if let Some((_, desk)) = &mut self.desk {
+            if let Some(new) = learned(desk, (self.m.w as f32, self.m.h as f32), &s.px, s.at, &windows) {
+                *desk = Arc::new(new);
+            }
+        }
+    }
+    /// Ready to take pictures of the screen as it would be without our glass. `side`: which part of the bar is on it.
+    fn shoot(&self, side: Side) -> Shoot {
+        let (now, sight) = (Instant::now(), self.sight());
+        let bar = self.bar.iter().filter(|b| side.shows(b.0) || !matches!(b.1.what, What::Island(_))).map(|b| &b.1);
+        let rest = [&self.pop, &self.sheet, &self.menu, &self.tip].into_iter().flatten().chain(self.leaving.iter().map(|l| &l.0));
+        let own = bar.chain(rest).map(|s| {
+            let at = px(s.rect, self.scale);
+            // It may still be growing or shrinking.
+            let hole = around(at, s.glass.shape(now).rect.offset(0.0, s.glass.rise(now)));
+            (hole, sight.known(&s.what, &s.curve, at).map(|v| v.scenery.clone()))
+        });
+        let mut own: Vec<_> = own.collect();
+        // What only the desktop picture is known for comes first, so that the others can improve on it.
+        own.sort_by_key(|o| o.1.is_some());
+        Shoot { m: (self.m.x, self.m.y, self.m.w, self.m.h), k: self.scale, wall: self.scenery.as_ref().map(|s| s.scenery.clone()), still: self.still, lens: self.eye, own }
+    }
+    /// The bar is about to come back: see now what it will be in front of, before it is there.
+    fn foresee(&mut self, st: &State, motion: Motion, was: Side) {
+        if self.still || self.scenery.is_none() {
+            return;
+        }
+        // Some of it may still be on its way out.
+        let there = if self.clear_at.is_some_and(|t| t > Instant::now()) { Side::Here } else { was };
+        let Some(s) = self.shoot(there).part(self.strip_at_edge()).and_then(|p| scene(&self.gfx, p).ok()) else { return };
+        self.strip_live = Gaze { view: Some(s), when: Some(Instant::now()), pause: SOON, again: false };
+        let sight = self.sight();
+        let cx = Cx { gfx: &self.gfx, st, pal: st.pal, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
+        for (_, s) in self.bar.iter_mut().filter(|b| !was.shows(b.0) && matches!(b.1.what, What::Island(_))) {
+            s.better = Some(sight.suit(&s.what, &s.curve, px(s.rect, self.scale), Some(&s.pal))).filter(|p| *p != s.pal);
+            let _ = s.recolour(&cx, &self.style, Duration::ZERO);
+            // Nobody sees it yet, so nothing has to fade.
+            (s.curve.lens, s.curve.shown, s.curve.asked) = (None, None, None);
+        }
+    }
+
+    /// Take hold of the settings, or let go of them.
+    pub fn grip(&mut self, on: bool) {
+        self.held_sheet = on;
+        if on {
+            // Something may have changed behind them since the last look.
+            self.fresh = false;
+        }
+    }
+    pub fn carry_sheet(&mut self, st: &State, motion: Motion, to: (f32, f32)) -> Result<()> {
+        let Some(s) = self.sheet.as_mut() else { return Ok(()) };
+        let r = layout::within(self.ctx, to, (s.rect.w, s.rect.h));
+        self.sheet_at = Some((r.x, r.y));
+        let cx = Cx { gfx: &self.gfx, st, pal: st.pal, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
+        s.carry(&cx, r)
+    }
+
+    /// See to it that every piece of glass shows what is behind it, and ask for the edges that are not right. While the
+    /// glass moves they are asked for one after the other, as fast as they come.
+    fn curves(&mut self, now: Instant) -> Option<Instant> {
+        const FRAME: Duration = Duration::from_millis(16);
+        static NUMBER: AtomicU64 = AtomicU64::new(0);
+        self.scenery.as_ref()?;
+        let mut next = self.look_behind(now);
+        self.tuning = self.tuning.filter(|t| *t > now);
+        let tuning = self.tuning.is_some();
+        if let Some(t) = self.tuning {
+            next = Some(next.map_or(t, |n| n.min(t)));
+        }
+        self.seek_softer(tuning);
+        let sight = self.sight();
+        for s in self.bar.iter_mut().map(|b| &mut b.1).chain([&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.tip, &mut self.cargo].into_iter().flatten()) {
+            let at = px(s.rect, self.scale);
+            let held = self.held_sheet && matches!(s.what, What::Settings(_));
+            // Raised towards the pointer it sees other things than lying down, so that counts as moving too.
+            let moving = held || !s.glass.left(now).is_zero() || s.glass.rising(now);
+            s.curve.kept = sight.looked(&s.what, at).cloned().or(s.curve.kept.take()).filter(|_| sight.looks(&s.what));
+            let Some(from) = sight.behind(&s.what, &s.curve, at).cloned() else { continue };
+            // While it turns, nothing may come in between, or the rest of the way would be a jump.
+            let turning = s.turned.map(|t| t + SHIFT).filter(|t| *t > now);
+            if let Some(t) = turning {
+                next = Some(next.map_or(t, |n| n.min(t)));
+            }
+            // Once it lies still, for it may only pass by there.
+            if !moving && !tuning && turning.is_none() && s.judged != Some((from.id, at)) {
+                let new = self.eye.suit(&from.scenery, at, Some(&s.pal));
+                match s.mood.wait(now, &s.pal, &new, jobs::lights(&from.scenery, at)) {
+                    // Not yet. Then it is judged again by what is there by that time.
+                    Some(t) => next = Some(next.map_or(t, |n| n.min(t))),
+                    None => {
+                        s.judged = Some((from.id, at));
+                        s.better = Some(new).filter(|p| *p != s.pal);
+                    }
+                }
+            }
+            if let Some(t) = s.next_ink() {
+                next = Some(next.map_or(t, |n| n.min(t)));
+            }
+            let dark = s.pal.dark;
+            let id = from.id * 2 + dark as u64;
+            let turns = |old: Option<u64>| old.is_some_and(|o| (o ^ id) & 1 == 1);
+            // All this lies under the moving pictures. There has to be something for when they stop, and light or dark as they are.
+            if s.curve.moving.is_some() && s.curve.shown.is_some_and(|b| !turns(Some(b.1))) && !turns(s.curve.lens) {
+                if moving && !held {
+                    // Whoever draws them has to be told where the glass is, and at last where it stays.
+                    next = Some(next.map_or(now + FRAME, |n| n.min(now + FRAME)));
+                }
+                continue;
+            }
+            if turning.is_some() && !moving && !turns(s.curve.lens) && !turns(s.curve.shown.map(|b| b.1)) {
+                continue;
+            }
+            if s.curve.lens != Some(id) {
+                let time = if s.curve.lens.is_none() || tuning {
+                    Duration::ZERO
+                } else if turns(s.curve.lens) {
+                    SHIFT
+                } else {
+                    TURN
+                };
+                if s.glass.lens(from.soft[dark as usize].brush(), from.scenery.at, time).is_ok() {
+                    s.curve.lens = Some(id);
+                }
+            }
+            if !curved(&s.what) {
+                continue;
+            }
+            let pal = s.pal;
+            let ask = |glass: Rect, radius: f32, quick: bool| Ask { number: NUMBER.fetch_add(1, Relaxed) + 1, glass, radius, scale: self.scale, quick, pal, behind: from.scenery.clone() };
+            // Where it will be when the answer is there.
+            let mut shape = if moving { s.glass.shape(now + FRAME) } else { s.glass.target() };
+            shape.rect = shape.rect.offset(0.0, s.glass.rise(if moving { now + FRAME } else { now }));
+            let quick = moving || tuning;
+            let tint = pal.tint.0.a.to_bits();
+            let want = (shape.rect, id, quick, tint);
+            let turned = turns(s.curve.shown.map(|b| b.1));
+            if s.curve.shown.is_none() || turned {
+                // It must not appear without one, nor turn light or dark later than the rest, so this time we wait. In a hurry
+                // it takes only a moment.
+                let p = ask(shape.rect, shape.radius, true).paint();
+                s.curve.asked = None;
+                if s.glass.bend((p.w, p.h), &p.bgra, bent_part(&p, self.scale, true), 2.0, if turned { SHIFT } else { Duration::ZERO }).is_ok() {
+                    s.curve.shown = Some((shape.rect, id, true, tint));
+                }
+            }
+            if s.curve.asked.is_some() {
+                continue;
+            }
+            if s.curve.shown == Some(want) {
+                if moving && !held {
+                    next = Some(next.map_or(now + FRAME, |n| n.min(now + FRAME)));
+                }
+                continue;
+            }
+            let a = ask(shape.rect, shape.radius, quick);
+            s.curve.asked = Some((a.number, want));
+            self.asks.push(a);
+        }
+        next
+    }
+    /// Windows on this screen may be moving.
+    pub fn moved(&self) {
+        if let Some(l) = &self.follower {
+            l.moved();
+        }
+    }
+    /// Tell whoever draws what is behind the glass where that is now. `on`: the user wants to see it move.
+    pub fn follow(&mut self, link: &jobs::Link, on: bool, now: Instant) -> Option<Instant> {
+        let mut next = None;
+        let wall = self.scenery.as_ref().map(|v| v.scenery.px.clone()).filter(|_| on && !self.still);
+        let Some(wall) = wall else {
+            if self.follower.is_some() {
+                (self.follower, self.asked_for) = (None, None);
+            }
+            self.fluid = [Fluid::Cannot, Fluid::Cannot];
+            self.flow(now, &mut next);
+            return next;
+        };
+        // With what has been seen of the icons.
+        let wall = self.desk.as_ref().filter(|d| Arc::ptr_eq(&d.0, &wall)).map_or(wall, |d| d.1.clone());
+        let piece = |s: &Surface| {
+            let moving = (!s.glass.left(now).is_zero() || s.glass.rising(now)) && !far(s, now, self.scale);
+            let shape = if moving { s.glass.shape(now) } else { s.glass.target() };
+            live::Piece { at: shape.rect.offset(0.0, s.glass.rise(now)), radius: shape.radius, pal: s.pal }
+        };
+        let islands: Vec<_> = self.bar.iter().filter(|b| self.side == Side::Here && matches!(b.1.what, What::Island(_))).map(|b| piece(&b.1)).collect();
+        let bar = Some(live::Spot { at: self.strip_at_edge(), glass: islands }).filter(|s| !s.glass.is_empty());
+        // A panel is given moving pictures once it has arrived, and not while it is dragged about.
+        let more = -8.0 * self.scale;
+        let screen = (self.m.w as f32, self.m.h as f32);
+        let panel = self.panel().filter(|s| !self.held_sheet && s.glass.left(now).is_zero()).map(|s| {
+            let r = px(s.rect, self.scale).inset(more * 5.0, more * 5.0);
+            let (x, y) = (r.x.max(0.0).floor(), r.y.max(0.0).floor());
+            live::Spot { at: rect(x, y, r.right().min(screen.0).ceil() - x, r.bottom().min(screen.1).ceil() - y), glass: vec![piece(s)] }
+        });
+        let spots = [bar, panel.filter(|s| s.at.w >= 1.0 && s.at.h >= 1.0)];
+        let near = |s: &live::Spot| self.windows.iter().any(|w| meet(*w, s.at));
+        if self.follower.is_none() && !spots.iter().flatten().any(near) {
+            self.fluid = [Fluid::Nothing, Fluid::Nothing];
+            self.flow(now, &mut next);
+            return next;
+        }
+        for (f, s) in self.fluid.iter_mut().zip(&spots) {
+            match (&*f, s) {
+                (_, None) => *f = Fluid::Nothing,
+                (Fluid::On(_, at), Some(s)) if *at != s.at => *f = Fluid::Nothing,
+                _ => {}
+            }
+        }
+        let scene = live::Scene { origin: (self.m.x, self.m.y), spots, scale: self.scale, eye: self.eye, wall, screen };
+        if self.asked_for.as_ref() != Some(&scene) {
+            self.asked_for = Some(scene.clone());
+            self.follower.get_or_insert_with(|| Live::new(link, self.m.id)).show(scene);
+        }
+        self.flow(now, &mut next);
+        next
+    }
+    /// Give each piece of glass its moving pictures, or take them away.
+    fn flow(&mut self, now: Instant, next: &mut Option<Instant>) {
+        let panel = self.panel().map(|s| s.what.clone());
+        for s in self.bar.iter_mut().map(|b| &mut b.1).chain([&mut self.pop, &mut self.sheet].into_iter().flatten()) {
+            let part = if matches!(s.what, What::Island(_)) { Some(Part::Bar) } else { (panel.as_ref() == Some(&s.what)).then_some(Part::Panel) };
+            // The pictures are always a moment behind the glass. Where it opens or closes that is far.
+            let far = far(s, now, self.scale);
+            if far {
+                *next = Some(next.map_or(now + CHECK, |n| n.min(now + CHECK)));
+            }
+            let want = part.filter(|_| !far).and_then(|p| if let Fluid::On(b, at) = &self.fluid[p as usize] { Some((p, b, *at)) } else { None });
+            if s.curve.moving != want.as_ref().map(|w| w.0) {
+                s.curve.moving = want.as_ref().map(|w| w.0);
+                if want.is_none() {
+                    // What lay under the pictures is from before them. Make it anew at once.
+                    (s.curve.lens, s.curve.shown, s.curve.asked) = (None, None, None);
+                }
+                let _ = s.glass.moving(want.map(|w| (w.1, w.2)), TURN);
+            }
+        }
+    }
+    pub fn live(&mut self, part: Part, state: live::State) {
+        self.fluid[part as usize] = match state {
+            live::State::On(p, at) => self.gfx.pictures(&p.0).map_or(Fluid::Cannot, |b| Fluid::On(b, at)),
+            live::State::Nothing => Fluid::Nothing,
+            live::State::Cannot => Fluid::Cannot,
+        };
+        // Glass that shows the pictures of before has to be given the new ones.
+        for s in self.bar.iter_mut().map(|b| &mut b.1).chain([&mut self.pop, &mut self.sheet].into_iter().flatten()) {
+            if s.curve.moving == Some(part) {
+                s.curve.moving = None;
+                if !matches!(self.fluid[part as usize], Fluid::On(..)) {
+                    (s.curve.lens, s.curve.shown, s.curve.asked) = (None, None, None);
+                    let _ = s.glass.moving(None, TURN);
+                }
+            }
+        }
+    }
+    /// Give the glass the colours that suit what is behind it now. Returns whether any has changed.
+    pub fn recolour(&mut self, st: &State, motion: Motion) -> bool {
+        let cx = Cx { gfx: &self.gfx, st, pal: st.pal, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
+        let (mut any, now) = (false, Instant::now());
+        for s in self.bar.iter_mut().map(|b| &mut b.1).chain([&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.tip, &mut self.cargo].into_iter().flatten()) {
+            any |= s.next_ink().is_some_and(|t| t <= now) && s.recolour(&cx, &self.style, SHIFT).is_ok();
+        }
+        any
+    }
+    /// The edge is ready.
+    pub fn curve(&mut self, number: u64, p: &Pixels) -> bool {
+        for s in self.bar.iter_mut().map(|b| &mut b.1).chain([&mut self.pop, &mut self.sheet, &mut self.menu].into_iter().flatten()) {
+            if let Some((_, bent)) = s.curve.asked.filter(|a| a.0 == number) {
+                s.curve.asked = None;
+                let time = if bent.2 { Duration::ZERO } else { Duration::from_millis(140) };
+                if s.glass.bend((p.w, p.h), &p.bgra, bent_part(p, self.scale, bent.2), if bent.2 { 2.0 } else { 1.0 }, time).is_ok() {
+                    s.curve.shown = Some(bent);
+                }
+                return true;
+            }
+        }
+        false
+    }
+
     /// The picture of a carried window, if any of it is on this screen.
     fn card(&self, c: &Cargo) -> Option<Rect> {
         let (x, y) = self.point(c.at.0 - self.m.x, c.at.1 - self.m.y);
@@ -473,14 +1084,15 @@ impl Overlay {
         if cargo.is_none() && self.cargo.is_none() && self.target.is_none() {
             return Ok(());
         }
-        let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
+        let cx = Cx { gfx: &self.gfx, st, pal: st.pal, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
         let size = (self.m.w as f32, self.m.h as f32);
         let card = cargo.and_then(|c| Some((What::Carried(c.win), self.card(c)?)));
         match (self.cargo.as_mut(), &card) {
             (Some(s), Some((what, r))) => s.update(&cx, what, *r, dirty, None)?,
             (None, Some((what, r))) => {
                 // At once: it takes the place of what the pointer was on.
-                let s = Surface::new(&cx, &self.style, size, what, *r, (0.0, 0.0))?;
+                let pal = self.sight().suit(what, &Curve::default(), px(*r, self.scale), None);
+                let s = Surface::new(&cx.on(pal), &self.style, size, what, *r, (0.0, 0.0))?;
                 self.panels.Children()?.InsertAtTop(&s.glass.root)?;
                 s.glass.show()?;
                 self.cargo = Some(s);
@@ -591,7 +1203,7 @@ impl Overlay {
     fn mask(&mut self, st: &State) {
         let k = self.scale;
         let mut v: Vec<_> = vec![];
-        if self.side != Side::Here && !self.kept_off {
+        if !matches!(self.side, Side::Here | Side::Corner | Side::CornerPill) && !self.kept_off {
             // A thread at the edge brings the bar back.
             let strip = (2.0 * k).round().max(2.0) as i32;
             let y = if st.cfg.bar.edge == Edge::Bottom { self.m.h - strip } else { 0 };
@@ -618,11 +1230,14 @@ impl Overlay {
     }
 
     /// The part between the middle of an island and the edge of the screen. It belongs to the island
-    /// too: the edge is easy to hit, and the pointer is there when it has called the bar. The button for the
-    /// desktop has all of its corner.
+    /// too: the edge is easy to hit, and the pointer is there when it has called the bar. The buttons in
+    /// the corners have all of theirs.
     fn to_the_edge(&self, st: &State, i: Island, r: Rect) -> Rect {
-        let corner = i == Island::ShowDesktop && r.right() > self.ctx.w - layout::MARGIN - 1.0;
-        let r = if corner { rect(r.x, r.y, self.ctx.w - r.x, r.h) } else { r };
+        let r = match i {
+            Island::ShowDesktop if r.right() > self.ctx.w - layout::MARGIN - 1.0 => rect(r.x, r.y, self.ctx.w - r.x, r.h),
+            Island::Tuck if r.x < layout::MARGIN + 1.0 => rect(0.0, r.y, r.right(), r.h),
+            _ => r,
+        };
         match st.cfg.bar.edge {
             Edge::Bottom => rect(r.x, r.cy(), r.w, self.ctx.h - r.cy()),
             Edge::Top => rect(r.x, 0.0, r.w, r.cy()),
@@ -659,14 +1274,14 @@ impl Overlay {
     }
     /// Do something to a surface that may paint.
     pub fn with<R>(&mut self, st: &State, motion: Motion, s: Slot, f: impl FnOnce(&Cx, &mut Surface) -> R) -> Option<R> {
-        let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
+        let cx = Cx { gfx: &self.gfx, st, pal: st.pal, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
         let surface = match s {
             Slot::Menu => self.menu.as_mut(),
             Slot::Sheet => self.sheet.as_mut(),
             Slot::Pop => self.pop.as_mut(),
             Slot::Bar(i) => self.bar.iter_mut().find(|b| b.0 == i).map(|b| &mut b.1),
         }?;
-        Some(f(&cx, surface))
+        Some(f(&cx.on(surface.pal), surface))
     }
     /// What is at a point, from the top layer down.
     pub fn hit(&self, st: &State, x: f32, y: f32) -> Option<(Slot, Option<Place>)> {
@@ -720,7 +1335,7 @@ impl Overlay {
     /// Send islands over the edge (`false`) or bring them back (`true`), in a wave that starts at
     /// `from`, a place along the bar, or ends there. Returns how long the last one is on its way.
     fn carry(&self, st: &State, motion: Motion, from: Option<f32>, which: impl Fn(Island) -> Option<bool>) -> Duration {
-        let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
+        let cx = Cx { gfx: &self.gfx, st, pal: st.pal, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
         let x = from.unwrap_or(self.ctx.w / 2.0);
         let dy = if st.cfg.bar.edge == Edge::Bottom { 76.0 } else { -76.0 } * self.scale;
         // The pill alone comes out from below itself.
@@ -757,11 +1372,15 @@ impl Overlay {
             return;
         }
         if side.shows(Island::Pill) {
-            let alone = side == Side::Pill;
+            let alone = matches!(side, Side::Pill | Side::CornerPill);
             self.unseen |= !was.shows(Island::Pill) && self.alone != alone;
             self.alone = alone;
         }
+        if side == Side::Here {
+            self.foresee(st, motion, was);
+        }
         let time = self.carry(st, motion, from, |i| Some(side.shows(i)).filter(|on| *on != was.shows(i)));
+        self.clear_at = (side != Side::Here).then(|| Instant::now() + time + Duration::from_millis(200));
         if side == Side::Gone {
             // Gone from the screen altogether, so the system can hand it to the video or the game.
             self.hide_at = Some(Instant::now() + time + Duration::from_millis(60));
@@ -898,6 +1517,8 @@ impl Overlay {
             }
             keep
         });
+        let curves = self.curves(now);
+        soon(curves);
         if self.thumbs_at.is_some_and(|t| now >= t) {
             self.thumbs_at = None;
             self.thumbs_for.clear();
@@ -926,6 +1547,192 @@ impl Overlay {
             win::raise(self.input);
         } else if !self.kept_off {
             win::raise(self.input);
+        }
+    }
+}
+
+/// Give a picture a number and hand it to the compositor.
+fn scene(gfx: &Rc<Gfx>, scenery: Scenery) -> Result<Rc<View>> {
+    static NUMBER: AtomicU64 = AtomicU64::new(1);
+    let soft = |p: &Pixels| -> Result<Layer> {
+        let l = gfx.layer()?;
+        l.paint(p.w as f32, p.h as f32, 1.0, |q| q.raw(p.w, p.h, &p.bgra))?;
+        l.stretch()?;
+        Ok(l)
+    };
+    let soft = [soft(&scenery.soft[0])?, soft(&scenery.soft[1])?];
+    Ok(Rc::new(View { id: NUMBER.fetch_add(1, Relaxed), scenery, soft }))
+}
+/// How much of the picture of an edge must not be stretched, from each side: its corner, or as much of it as there is.
+fn bent_part(p: &Pixels, scale: f32, quick: bool) -> f32 {
+    let most = (36.0 * scale * if quick { 0.5 } else { 1.0 }).ceil();
+    most.min((p.w.min(p.h) as f32 - 1.0) / 2.0).floor().max(0.0)
+}
+/// Small things that come and go with the pointer have a plain edge.
+fn curved(w: &What) -> bool {
+    !matches!(w, What::Tip(_) | What::Carried(_))
+}
+fn meet(a: Rect, b: Rect) -> bool {
+    a.x < b.right() && a.right() > b.x && a.y < b.bottom() && a.bottom() > b.y
+}
+fn holds(a: Rect, b: Rect) -> bool {
+    a.x <= b.x && a.y <= b.y && a.right() >= b.right() && a.bottom() >= b.bottom()
+}
+
+/// How soon to look again after something has changed.
+const SOON: Duration = Duration::from_millis(300);
+/// How long all of a piece of glass takes to turn light or dark, or to show another picture.
+const TURN: Duration = Duration::from_millis(110);
+/// The same where light glass turns dark, or dark glass light: quick, but nothing that jumps at the eye.
+pub const SHIFT: Duration = Duration::from_millis(320);
+
+/// What moves behind a part of the glass, as `live` has it.
+enum Fluid {
+    On(CompositionSurfaceBrush, Rect),
+    /// Only the desktop is there, or it is not known yet.
+    Nothing,
+    Cannot,
+}
+/// The desktop with what a look at `at` shows of it, outside of the windows. `None` if that is nothing new. `screen`: the size of
+/// all that `desk` shows.
+fn learned(desk: &Pixels, screen: (f32, f32), seen: &Pixels, at: Rect, windows: &[Rect]) -> Option<Pixels> {
+    let (kx, ky) = (screen.0 / desk.w as f32, screen.1 / desk.h as f32);
+    let (sx, sy) = (seen.w as f32 / at.w, seen.h as f32 / at.h);
+    let to = |v: f32, max: u32| v.clamp(0.0, max as f32) as u32;
+    let mut new: Option<Pixels> = None;
+    for y in to((at.y / ky).ceil(), desk.h)..to((at.bottom() / ky).floor(), desk.h) {
+        for x in to((at.x / kx).ceil(), desk.w)..to((at.right() / kx).floor(), desk.w) {
+            let (px, py) = ((x as f32 + 0.5) * kx, (y as f32 + 0.5) * ky);
+            if windows.iter().any(|w| w.contains(px, py)) {
+                continue;
+            }
+            let (u, v) = ((((px - at.x) * sx) as u32).min(seen.w - 1), (((py - at.y) * sy) as u32).min(seen.h - 1));
+            let (from, to) = (((v * seen.w + u) * 4) as usize, ((y * desk.w + x) * 4) as usize);
+            let c = &seen.bgra[from..from + 4];
+            if (0..3).any(|i| new.as_ref().unwrap_or(desk).bgra[to + i].abs_diff(c[i]) > 6) {
+                new.get_or_insert_with(|| desk.clone()).bgra[to..to + 4].copy_from_slice(c);
+            }
+        }
+    }
+    new
+}
+/// What the last look at a part of the screen has shown, when it was, and how long to wait before the next one.
+#[derive(Default)]
+struct Gaze {
+    view: Option<Rc<View>>,
+    when: Option<Instant>,
+    pause: Duration,
+    /// Something has happened since.
+    again: bool,
+}
+impl Gaze {
+    fn knows(&self, at: Rect) -> bool {
+        self.view.as_ref().is_some_and(|v| holds(v.scenery.at, at))
+    }
+}
+
+/// What is behind the glass of this screen, as far as it is known.
+struct Sight {
+    wall: Option<Rc<View>>,
+    live: Option<Rc<View>>,
+    strip: Option<Rc<View>>,
+    still: bool,
+    eye: jobs::Lens,
+}
+impl Sight {
+    /// Whether this glass shows more than the desktop picture. A menu has what was on the screen when it opened.
+    fn looks(&self, w: &What) -> bool {
+        !self.still && !matches!(w, What::Menu(_))
+    }
+    /// The last look, if this glass is in it. All of the bar goes by the same one, so its parts cannot disagree.
+    fn looked(&self, w: &What, at: Rect) -> Option<&Rc<View>> {
+        let v = if matches!(w, What::Island(_)) { &self.strip } else { &self.live };
+        v.as_ref().filter(|l| self.looks(w) && holds(l.scenery.at, at))
+    }
+    /// The best that has been seen there.
+    fn known<'a>(&'a self, w: &What, c: &'a Curve, at: Rect) -> Option<&'a Rc<View>> {
+        let kept = c.kept.as_ref().filter(|k| self.looks(w) && holds(k.scenery.at, at));
+        let shot = c.shot.as_ref().filter(|p| holds(p.scenery.at, at));
+        self.looked(w, at).or(kept).or(shot)
+    }
+    /// Whether nothing better could be had, either.
+    fn knows(&self, w: &What, c: &Curve, at: Rect) -> bool {
+        self.still || self.known(w, c, at).is_some()
+    }
+    /// Where nothing is known the desktop has to do: blurred, it is at least the light of this screen.
+    fn behind<'a>(&'a self, w: &What, c: &'a Curve, at: Rect) -> Option<&'a Rc<View>> {
+        self.known(w, c, at).or(self.wall.as_ref())
+    }
+    fn suit(&self, w: &What, c: &Curve, at: Rect, was: Option<&Palette>) -> Palette {
+        self.wall.as_ref().and_then(|_| self.behind(w, c, at)).map_or(self.eye.theme(), |v| self.eye.suit(&v.scenery, at, was))
+    }
+}
+/// The smallest place that has both in it.
+fn around(a: Rect, b: Rect) -> Rect {
+    let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+    rect(x, y, a.right().max(b.right()) - x, a.bottom().max(b.bottom()) - y)
+}
+
+/// Takes a picture of a place where glass is about to appear. All in pixels of the screen.
+struct Shoot {
+    m: (i32, i32, i32, i32),
+    k: f32,
+    wall: Option<Scenery>,
+    still: bool,
+    lens: jobs::Lens,
+    /// Our own glass, which is not going to be behind itself, and what is known to be behind it.
+    own: Vec<(Rect, Option<Scenery>)>,
+}
+impl Shoot {
+    /// `None` where only the desktop picture is wanted. The picture never leaves the memory of the program, and goes
+    /// when the panel does.
+    fn at(&self, r: Rect, over_glass: bool) -> Option<Scenery> {
+        self.wall.as_ref()?;
+        let r = px(r, self.k);
+        if !over_glass && self.still {
+            return None;
+        }
+        // Some more, because a panel may still grow.
+        let (_, _, mw, mh) = self.m;
+        let more = (if over_glass { 0.0 } else { 40.0 } * self.k).round();
+        let (x, y) = ((r.x - more).max(0.0).floor(), (r.y - more).max(0.0).floor());
+        let (w, h) = ((r.right() + more).min(mw as f32).ceil() - x, (r.bottom() + more).min(mh as f32).ceil() - y);
+        if !over_glass {
+            return self.part(rect(x, y, w, h));
+        }
+        self.take(rect(x, y, w, h), false)
+    }
+    /// A part of the screen as it is behind our glass.
+    fn part(&self, at: Rect) -> Option<Scenery> {
+        self.take(at, true)
+    }
+    fn take(&self, at: Rect, past: bool) -> Option<Scenery> {
+        let wall = self.wall.as_ref()?;
+        let mut p = smooth_platform::image::screen(self.m.0 + at.x as i32, self.m.1 + at.y as i32, at.w as i32, at.h as i32)?;
+        for (hole, behind) in self.own.iter().filter(|_| past) {
+            patch(&mut p, at, hole.inset(-2.0, -2.0), wall);
+            if let Some(b) = behind {
+                // With its shadow.
+                let more = -40.0 * self.k;
+                patch(&mut p, at, hole.inset(more, more), b);
+            }
+        }
+        let half = p.shrink(p.w / 2, p.h / 2);
+        Some(self.lens.scenery(Arc::new(half), at))
+    }
+}
+/// Put another picture where something of ours is in the way, as far as it reaches.
+fn patch(p: &mut Pixels, at: Rect, hole: Rect, wall: &Scenery) {
+    let (x, y) = (hole.x.max(wall.at.x), hole.y.max(wall.at.y));
+    let hole = rect(x, y, hole.right().min(wall.at.right()) - x, hole.bottom().min(wall.at.bottom()) - y);
+    let (kx, ky) = (wall.px.w as f32 / wall.at.w, wall.px.h as f32 / wall.at.h);
+    let to = |v: f32, max: u32| v.clamp(0.0, max as f32) as u32;
+    for y in to(hole.y - at.y, p.h)..to(hole.bottom() - at.y, p.h) {
+        for x in to(hole.x - at.x, p.w)..to(hole.right() - at.x, p.w) {
+            let u = (((x as f32 + at.x - wall.at.x) * kx) as u32).min(wall.px.w - 1);
+            let v = (((y as f32 + at.y - wall.at.y) * ky) as u32).min(wall.px.h - 1);
+            let (a, b) = (((y * p.w + x) * 4) as usize, ((v * wall.px.w + u) * 4) as usize);
+            p.bgra[a..a + 4].copy_from_slice(&wall.px.bgra[b..b + 4]);
         }
     }
 }
@@ -968,6 +1775,18 @@ fn plan_thumbs(list: &[(isize, Rect)], shown: bool, pending_at: Option<Instant>,
 mod tests {
     use super::*;
     #[test]
+    fn icons_are_learned_where_no_window_is() {
+        let plain = |w: u32, h: u32, v: u8| Pixels { w, h, bgra: [v; 4].repeat((w * h) as usize) };
+        // Half the size of the screen, and a look at a part of it, with a window over its right side.
+        let desk = plain(100, 50, 40);
+        let at = rect(40.0, 20.0, 80.0, 40.0);
+        let window = rect(80.0, 0.0, 120.0, 100.0);
+        let new = learned(&desk, (200.0, 100.0), &plain(40, 20, 200), at, &[window]).unwrap();
+        let v = |x: u32, y: u32| new.bgra[((y * 100 + x) * 4) as usize];
+        assert_eq!((v(20, 10), v(39, 29), v(41, 15), v(19, 15), v(30, 9)), (200, 200, 40, 40, 40));
+        assert!(learned(&new, (200.0, 100.0), &plain(40, 20, 200), at, &[window]).is_none(), "nothing new");
+    }
+    #[test]
     fn refreshes_do_not_starve_pending_window_previews() {
         let t0 = Instant::now();
         let delay = Duration::from_millis(180);
@@ -984,6 +1803,27 @@ mod tests {
         // If the preview device is lost (`shown == false`), a refresh schedules recovery immediately.
         assert_eq!(plan_thumbs(&a, false, None, &[], t0 + Duration::from_secs(5), delay), ThumbPlan::Wait(t0 + Duration::from_secs(5) + delay));
         assert_eq!(plan_thumbs(&[], false, Some(t0 + delay), &a, t0, delay), ThumbPlan::Clear);
+    }
+    #[test]
+    fn our_own_glass_is_painted_over_with_the_desktop() {
+        let mut p = Pixels { w: 20, h: 10, bgra: vec![0; 800] };
+        let px = Arc::new(Pixels { w: 50, h: 50, bgra: vec![200; 10000] });
+        let wall = Scenery { px: px.clone(), steps: [px.clone(), px.clone(), px.clone()], soft: [px.clone(), px], at: rect(0.0, 0.0, 100.0, 100.0), blur: 1.0 };
+        // It reaches over two edges of the picture.
+        patch(&mut p, rect(80.0, 90.0, 20.0, 10.0), rect(90.0, 95.0, 40.0, 40.0), &wall);
+        let at = |x: usize, y: usize| p.bgra[(y * 20 + x) * 4];
+        assert_eq!((at(9, 5), at(10, 4), at(10, 5), at(19, 9)), (0, 0, 200, 200));
+    }
+    #[test]
+    fn a_patch_ends_where_its_picture_ends() {
+        let mut p = Pixels { w: 40, h: 10, bgra: vec![0; 1600] };
+        // Half as sharp as the screen, and only of a part of it: dark on the left, bright on the right.
+        let bgra = (0..50).flat_map(|i| if i % 10 < 5 { [100; 4] } else { [200; 4] }).collect();
+        let px = Arc::new(Pixels { w: 10, h: 5, bgra });
+        let part = Scenery { px: px.clone(), steps: [px.clone(), px.clone(), px.clone()], soft: [px.clone(), px], at: rect(110.0, 50.0, 20.0, 10.0), blur: 1.0 };
+        patch(&mut p, rect(100.0, 50.0, 40.0, 10.0), rect(90.0, 40.0, 100.0, 100.0), &part);
+        let at = |x: usize| p.bgra[(5 * 40 + x) * 4];
+        assert_eq!((at(9), at(10), at(19), at(20), at(29), at(30)), (0, 100, 100, 200, 200, 0));
     }
     #[test]
     fn floating_panels_leave_their_islands_in_place() {
@@ -1008,5 +1848,12 @@ mod tests {
         assert_eq!(Side::of(Scene { news: true, middle: true, ..away }), Side::Pill);
         assert_eq!(Side::of(Scene { middle: true, ..away }), Side::Panel);
         assert!(Side::Pill.shows(Island::Pill) && !Side::Pill.shows(Island::Apps));
+        // Put away by hand, the button to bring it back stays.
+        let tucked = Scene { tucked: true, ..away };
+        assert_eq!(Side::of(tucked), Side::Corner);
+        assert_eq!(Side::of(Scene { middle: true, ..tucked }), Side::Corner);
+        assert_eq!(Side::of(Scene { news: true, ..tucked }), Side::CornerPill);
+        assert_eq!(Side::of(Scene { used: true, ..tucked }), Side::Here);
+        assert!([Side::Corner, Side::CornerPill].iter().all(|s| s.shows(Island::Tuck) && !s.shows(Island::Apps)));
     }
 }

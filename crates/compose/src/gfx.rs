@@ -29,7 +29,8 @@ pub struct Gfx {
 
 /// Painting happens on the processor: a page is a few milliseconds of work, once, and every
 /// movement after that belongs to the system compositor. A device on the graphics card paints no
-/// faster and costs some 80 MB of driver memory, a dozen threads, and on laptops an awake card.
+/// faster, costs a lot of driver memory, and on laptops an awake card. What is drawn all the time, the moving glass, has a
+/// device of its own on the card (`lens.rs`), and only while something moves.
 fn d3d_device() -> Result<ID3D11Device> {
     unsafe {
         let mut dev = None;
@@ -101,6 +102,13 @@ impl Gfx {
             size: Cell::new((0, 0)),
             painted: Cell::new(0),
         })
+    }
+    /// Pictures that come from another device, on which somebody else goes on drawing.
+    pub fn pictures(&self, chain: &IDXGISwapChain1) -> Result<CompositionSurfaceBrush> {
+        let s = unsafe { self.compositor.cast::<ICompositorInterop>()?.CreateCompositionSurfaceForSwapChain(chain)? };
+        let b = self.compositor.CreateSurfaceBrushWithSurface(&s)?;
+        b.SetStretch(CompositionStretch::Fill)?;
+        Ok(b)
     }
     /// Paint into memory instead of on screen. Pixels are premultiplied BGRA.
     pub fn offscreen(&self, w: u32, h: u32, scale: f32, draw: impl FnOnce(&mut Painter)) -> Result<Vec<u8>> {

@@ -76,7 +76,7 @@ pub fn draw(ui: &mut Ui, step: u8) {
                 ui.toggle(r, pad, 16.0, on, t, act);
             }
             ui.button(foot.cut_right(110.0).inset(6.0, 0.0), None, tr("Back"), Kind::Quiet, Act::Open(What::Welcome(1)));
-            ui.button(next, None, tr("Start"), Kind::Primary, Act::Close);
+            ui.button(next, None, tr("Get started"), Kind::Primary, Act::Close);
         }
     }
 }
@@ -85,11 +85,11 @@ fn head(ui: &mut Ui, a: &mut Rect, title: &str, sub: &str) {
     ui.text(sub, a.cut_top(24.0), 13.5, 400, ui.c.dim);
     a.cut_top(18.0);
 }
-/// The mark of the app: four drops around a point.
+/// The mark of the app: a drop of glass over a bar.
 pub fn mark(ui: &Ui, r: Rect) {
-    let c = ui.c;
-    let (s, gap) = (r.w * 0.46, r.w * 0.08);
-    for (i, col) in [c.accent, c.accent.mix(c.text, 0.55), c.accent.mix(c.text, 0.55), c.accent].into_iter().enumerate() {
-        ui.p.fill(rect(r.x + (i % 2) as f32 * (s + gap), r.y + (i / 2) as f32 * (s + gap), s, s), s * 0.38, col);
-    }
+    let pale = ui.c.accent.mix(ui.c.text, 0.55);
+    ui.p.fill(rect(r.x, r.y + r.h * 0.39, r.w, r.h * 0.22), r.h * 0.11, pale);
+    let drop = r.center(r.w * 0.68, r.h * 0.68);
+    ui.p.fill(drop, drop.w / 2.0, ui.c.accent);
+    ui.p.stroke(drop, drop.w / 2.0, r.w * 0.07, pale);
 }

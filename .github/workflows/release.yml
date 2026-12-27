@@ -31,8 +31,8 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo build --release --locked -p smooth-shell
       - name: It says what it should
-        run: test "$(target/release/smooth.exe --version | tr -d '\r')" = "Smooth ${TAG#v}"
-      - run: mkdir out && cp target/release/smooth.exe notes.md out && cd out && sha256sum -t smooth.exe > SHA256SUMS.txt
+        run: test "$(target/release/smooth-glass.exe --version | tr -d '\r')" = "Smooth Glass ${TAG#v}"
+      - run: mkdir out && cp target/release/smooth-glass.exe notes.md out && cd out && sha256sum -t smooth-glass.exe > SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
           name: release
@@ -63,12 +63,6 @@ jobs:
       - name: Attest build provenance
         uses: actions/attest@v4
         with:
-          subject-path: out/smooth.exe
-      # Running copies look for a file of this name, and compare it with the sum GitHub keeps.
-      - run: gh release create "$TAG" out/smooth.exe out/SHA256SUMS.txt --verify-tag --title "Smooth ${TAG#v}" --notes-file out/notes.md
-      # The version is out by now, so a Discord that does not answer must not make this look like a failure.
-      - name: Tell the Discord server
-        continue-on-error: true
-        env:
-          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
-        run: python3 .github/announce.py "$TAG" out/notes.md
+          subject-path: out/smooth-glass.exe
+      # Somebody has to publish the draft. Running copies look for a file of this name, and compare it with the sum GitHub keeps.
+      - run: gh release create "$TAG" out/smooth-glass.exe out/SHA256SUMS.txt --draft --verify-tag --title "Smooth Glass ${TAG#v}" --notes-file out/notes.md

@@ -3,7 +3,7 @@
 use crate::gfx::Gfx;
 use smooth_shapes::color::Color;
 use smooth_shapes::{rect, Rect};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use windows::core::*;
@@ -47,6 +47,10 @@ pub struct Shared {
     /// Figures of equal width, so clocks and percentages do not wobble.
     tabular: IDWriteTypography,
     widths: RefCell<Widths>,
+    /// The shade around letters that lie on clear glass (`Palette::halo`).
+    pub halo: Cell<Color>,
+    /// The compositor moves the beads of sliders, switches and choices. Otherwise they are painted where they rest.
+    pub beads: Cell<bool>,
     /// Texts that did not fit where they were drawn, once somebody asked for them.
     cut: RefCell<Option<std::collections::BTreeSet<String>>>,
 }
@@ -65,6 +69,8 @@ impl Shared {
                 dwrite,
                 tabular,
                 widths: Default::default(),
+                halo: Cell::new(Color::BLACK.alpha(0.0)),
+                beads: Cell::new(false),
                 cut: Default::default(),
                 formats: Default::default(),
                 family: RefCell::new(("Segoe UI Variable Text".into(), "Segoe UI Variable Display".into())),
@@ -263,6 +269,18 @@ impl<'a> Painter<'a> {
             unsafe { self.dc.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(a), radiusX: q, radiusY: q }, &b, width, None) }
         }
     }
+    /// An outline whose colour runs from the upper left corner to the lower right one, however long the shape is.
+    pub fn stroke_light(&self, a: Rect, radius: f32, width: f32, stops: &[(f32, Color)]) {
+        let a = a.inset(width / 2.0, width / 2.0);
+        if a.w <= 0.0 || a.h <= 0.0 || !self.sees(a) {
+            return;
+        }
+        let q = (radius - width / 2.0).max(0.0).min(a.w / 2.0).min(a.h / 2.0);
+        let k = 2.0 * a.w * a.h / (a.w * a.w + a.h * a.h);
+        if let Some(b) = self.gradient(stops, (a.x, a.y), (a.x + a.h * k, a.y + a.w * k)) {
+            unsafe { self.dc.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(a), radiusX: q, radiusY: q }, &b, width, None) }
+        }
+    }
     pub fn circle(&self, x: f32, y: f32, radius: f32, col: Color) {
         if let Some(b) = self.brush(col) {
             unsafe { self.dc.FillEllipse(&D2D1_ELLIPSE { point: v2(x, y), radiusX: radius, radiusY: radius }, &b) }
@@ -349,6 +367,21 @@ impl<'a> Painter<'a> {
             unsafe { self.dc.DrawGeometry(&g, &b, width, &self.gfx.shared.round) }
         }
     }
+    /// A soft shade around what is written straight on clear glass: where to draw it again, and with what.
+    /// Only the plain text colours of the theme get it. Coloured text, and text on an accent, has a ground of its own.
+    fn halo(&self, c: Color) -> Vec<(f32, f32, ID2D1SolidColorBrush)> {
+        let ground = self.gfx.shared.halo.get();
+        let plain = if ground.luminance() < 0.3 { c.r.min(c.g).min(c.b) > 0.9 } else { c.r.max(c.g).max(c.b) < 0.12 };
+        if ground.a == 0.0 || !plain {
+            return vec![];
+        }
+        let k = ground.a / smooth_shapes::color::HALO;
+        let ring = |d: f32, a: f32, at: [(f32, f32); 4]| {
+            let b = self.brush(ground.alpha(a * c.a.sqrt() * k));
+            at.into_iter().filter_map(move |(x, y)| Some((x * d, y * d + 0.3, b.clone()?)))
+        };
+        ring(1.8, 0.14, [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)]).chain(ring(0.7, 0.21, [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)])).collect()
+    }
     /// One line, vertically centred in `a`, ending with an ellipsis when it does not fit.
     pub fn text(&self, s: &str, a: Rect, t: TextStyle) {
         if let Some(cut) = self.gfx.shared.cut.borrow_mut().as_mut() {
@@ -367,6 +400,9 @@ impl<'a> Painter<'a> {
             let utf: Vec<u16> = s.encode_utf16().collect();
             let Ok(l) = sh.dwrite.CreateTextLayout(&utf, &f, a.w, a.h) else { return };
             let _ = l.SetTypography(&sh.tabular, DWRITE_TEXT_RANGE { startPosition: 0, length: utf.len() as u32 });
+            for (dx, dy, h) in self.halo(t.color) {
+                self.dc.DrawTextLayout(v2(a.x + dx, a.y + dy), &l, &h, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
             self.dc.DrawTextLayout(v2(a.x, a.y), &l, &b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
     }
@@ -387,7 +423,11 @@ impl<'a> Painter<'a> {
             let Ok(f) = self.gfx.shared.format(size, 400, Align::Center, false, true) else { return };
             let mut buf = [0u16; 2];
             let grow = a.inset(-size, -size);
-            self.dc.DrawText(glyph.encode_utf16(&mut buf), &f, &r(grow), &b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+            let utf = glyph.encode_utf16(&mut buf);
+            for (dx, dy, h) in self.halo(col) {
+                self.dc.DrawText(utf, &f, &r(grow.offset(dx, dy)), &h, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+            }
+            self.dc.DrawText(utf, &f, &r(grow), &b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
         }
     }
     fn upload(&self, b: &Bitmap) -> Option<ID2D1Bitmap1> {
@@ -464,8 +504,8 @@ impl<'a> Painter<'a> {
             unsafe { self.dc.PopAxisAlignedClip() }
         }
     }
-    /// Black pixels of a rounded, blurred box: the shadow texture.
-    pub(crate) fn raw(&self, w: u32, h: u32, bgra: &[u8]) {
+    /// Pixels as they are, from the upper left corner.
+    pub fn raw(&self, w: u32, h: u32, bgra: &[u8]) {
         let b = Bitmap { w, h, bgra: bgra.to_vec(), gpu: RefCell::new(None) };
         if let Some(img) = self.upload(&b) {
             unsafe { self.dc.DrawBitmap(&img, Some(&r(rect(0.0, 0.0, w as f32 / self.scale, h as f32 / self.scale))), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None) }

@@ -124,6 +124,7 @@ pub enum Slide {
     Brightness(isize),
     App(String),
     Seek,
+    Blur,
     Tint,
     IconSize,
 }
@@ -172,6 +173,8 @@ pub enum Act {
     EndProcess(u32),
     Window(isize),
     ShowDesktop,
+    /// Put the bar of this screen away, or bring it back.
+    Tuck,
     CloseWindow(isize),
     Media(os::media::Cmd),
     Timer(i64),
@@ -230,6 +233,7 @@ pub enum Act {
     LookForUpdate,
     Update,
     ColorPicker,
+    NightLight,
     Quit,
     RestartExplorer,
 }
@@ -348,7 +352,10 @@ pub enum Pill {
 pub struct State {
     pub cfg: Config,
     pub look: os::util::SystemLook,
+    /// The colours of the theme. Glass may have others where these are hard to read.
     pub pal: Palette,
+    /// The accent they are made of.
+    pub tone: Color,
     /// Taken from the wallpaper.
     pub accent: Color,
     /// Local time in seconds.
@@ -380,6 +387,8 @@ pub struct State {
     pub battery: Option<os::power::Battery>,
     pub screens: Vec<os::power::Screen>,
     pub mode: Option<os::power::Mode>,
+    /// `None` if it cannot be told.
+    pub night_light: Option<bool>,
     pub plans: Vec<os::power::Plan>,
     pub in_use: os::privacy::InUse,
 
@@ -395,6 +404,8 @@ pub struct State {
     pub agents: Option<Vec<Agent>>,
     pub code: Option<Code>,
     pub shot: Option<Shot>,
+    /// The screens whose bar was put away by hand.
+    pub tucked: Vec<isize>,
     pub volume_until: Option<Instant>,
     pub tray: Vec<os::tray::Icon>,
 
@@ -441,7 +452,8 @@ impl State {
         let accent = smooth_core::color::rgb(0x7aa2f7);
         let now = os::util::local_now();
         State {
-            pal: Palette::new(true, accent, cfg.look.tint),
+            pal: Palette::new(true, accent, cfg.look.shade),
+            tone: accent,
             cfg,
             look,
             accent,
@@ -470,6 +482,7 @@ impl State {
             battery: None,
             screens: vec![],
             mode: None,
+            night_light: None,
             plans: vec![],
             in_use: Default::default(),
             stats: Default::default(),
@@ -481,6 +494,7 @@ impl State {
             toast: None,
             code: None,
             shot: None,
+            tucked: vec![],
             volume_until: None,
             tray: vec![],
             weather: None,

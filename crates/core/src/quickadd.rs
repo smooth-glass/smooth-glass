@@ -139,6 +139,10 @@ fn means_day(say: Say, low: &[String], at: usize, n: usize) -> bool {
 }
 /// A day that begins at this word, and how many words it takes.
 fn day_at(say: Say, low: &[String], at: usize, today: Date) -> Option<(Date, usize)> {
+    // "por la mañana" is the morning.
+    if at > 0 && low[at] == "mañana" && low[at - 1] == "la" {
+        return None;
+    }
     let near: [(Of, i64); 3] = [(|w| &w.today, 0), (|w| &w.tomorrow, 1), (|w| &w.after_tomorrow, 2)];
     let near = near.into_iter().filter_map(|(of, days)| Some((today.add(days), phrase(say, of, low, at)?)));
     let days: [Of; 7] = [|w| &w.days[0], |w| &w.days[1], |w| &w.days[2], |w| &w.days[3], |w| &w.days[4], |w| &w.days[5], |w| &w.days[6]];
@@ -353,6 +357,17 @@ mod tests {
         assert_eq!(p("Buy 2 tickets"), Some(("Buy 2 tickets".into(), t, None)));
         assert_eq!(p("15:00"), None);
         assert_eq!(p("  "), None);
+    }
+    #[test]
+    fn understands_spanish() {
+        let t = Date::new(2026, 12, 24); // Thursday
+        let p = |s: &str| read(&say(&["en", "es"]), s, t, t).map(|e| (e.title, e.day, e.minutes));
+        assert_eq!(p("Dentista mañana a las 15:30"), Some(("Dentista".into(), t.add(1), Some(930))));
+        assert_eq!(p("Dentista a las 15.30 mañana"), Some(("Dentista".into(), t.add(1), Some(930))));
+        assert_eq!(p("Comida hoy 14:00"), Some(("Comida".into(), t, Some(840))));
+        assert_eq!(p("Llamar a Ana el viernes"), Some(("Llamar a Ana".into(), t.add(1), None)));
+        assert_eq!(p("Cine pasado mañana a la 1:00"), Some(("Cine".into(), t.add(2), Some(60))));
+        assert_eq!(p("Regar por la mañana"), Some(("Regar por la mañana".into(), t, None)));
     }
     #[test]
     fn a_price_is_not_a_time() {

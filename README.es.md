@@ -1,0 +1,39 @@
+<p align="center"><img src="docs/images/icon.png" width="128" alt="Una gota de cristal que curva una barra de color"></p>
+<h1 align="center">Smooth Glass</h1>
+<p align="center">Una barra de tareas de cristal para Windows 11 que curva la luz que tiene detrás.</p>
+<p align="center"><a href="https://github.com/smooth-glass/smooth-glass/releases/latest">Descargar</a> · <a href="README.md">English</a></p>
+
+> **Smooth Glass es una versión modificada de [Smooth](https://github.com/fursonek/smooth), de fursonek**, hecha a partir de su versión 0.6.0 en diciembre de
+> 2026. No es una versión oficial: los autores de Smooth no han hecho estos cambios ni los avalan.
+
+Sustituye la barra de tareas, el menú Inicio, Alt+Tab y los ajustes rápidos. Es un único programa nativo, escrito en Rust.
+
+> **Estado: 0.1, beta.** Puede tener fallos. `smooth-glass.exe --try` lo abre junto a la barra de Windows sin cambiar nada: empieza por ahí.
+
+## Qué cambia respecto a Smooth
+
+- **Cristal que curva la luz.** El borde curva lo que hay detrás según la ley de Snell y separa sus colores.
+- **Sin gris.** El cristal es transparente y toma los colores de la pantalla. El difuminado y el tinte se regulan en *Ajustes → Apariencia*.
+- **Gotas de cristal** en deslizadores e interruptores, y un rebote elástico al abrir los paneles.
+- **Fondo en tiempo real** y **cristal alrededor de las ventanas**, los dos en pruebas y apagados de serie.
+- **La barra se aparta** con un botón y flota sobre las ventanas maximizadas.
+- **Luz nocturna con un clic**, modo de diagnóstico y textos en español de España.
+- **Independiente.** Sus ajustes, sus actualizaciones y su instalación van aparte de los de Smooth.
+
+## Antes de instalarlo
+
+- **El archivo no está firmado.** Windows puede avisar al abrirlo y algún antivirus puede desconfiar. Cada versión lleva un `SHA256SUMS.txt` para
+  comprobarlo, y la compila GitHub a partir de este código.
+- **No lo abras a la vez que Smooth.** Se pueden tener los dos instalados, pero ambos sustituyen la misma barra.
+- **Gasta más que Smooth**, en memoria y en gráfica. Esta versión aún no se ha medido.
+- Si algo va mal, `smooth-glass.exe --restore` devuelve la barra de Windows.
+
+Los ajustes se guardan en `%LOCALAPPDATA%\Smooth Glass`. El resto de la documentación está [en inglés](README.md).
+
+## Créditos y licencia
+
+[fursonek](https://github.com/fursonek) y los colaboradores de [Smooth](https://github.com/fursonek/smooth);
+[X1nDi](https://github.com/fursonek/smooth/pull/230), por la luz nocturna; y
+[networkchannel](https://github.com/networkchannel/smooth-liquid-glass), por el rebote elástico. Software libre con licencia [GPL 3](LICENSE).
+
+Proyecto independiente, sin relación con Microsoft ni con su aval. Windows es una marca de Microsoft.

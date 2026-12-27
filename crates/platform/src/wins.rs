@@ -425,18 +425,22 @@ pub fn fullscreen(h: isize) -> Option<isize> {
 }
 /// Does what is visible of a window reach into this part of a monitor (`left, top, right, bottom`)?
 pub fn reaches(h: isize, monitor: isize, (l, t, r, b): (i32, i32, i32, i32)) -> bool {
+    seen(h, monitor).is_some_and(|q| q.x < r as f32 && q.right() > l as f32 && q.y < b as f32 && q.bottom() > t as f32)
+}
+/// The visible part of a window on the desktop, if it belongs to this monitor.
+pub fn seen(h: isize, monitor: isize) -> Option<Rect> {
     unsafe {
         let w = hwnd(h);
         // A maximised window hangs a little over the edges, into the next monitor.
         if IsZoomed(w).as_bool() && MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST).0 as isize != monitor {
-            return false;
+            return None;
         }
         let mut q = RECT::default();
         // Without the invisible edges that are there to be grabbed.
         if DwmGetWindowAttribute(w, DWMWA_EXTENDED_FRAME_BOUNDS, &mut q as *mut _ as _, size_of::<RECT>() as u32).is_err() && GetWindowRect(w, &mut q).is_err() {
-            return false;
+            return None;
         }
-        q.left < r && q.right > l && q.top < b && q.bottom > t
+        Some(from(q))
     }
 }
 fn is_shell_overlay(class: &str, exe: &str) -> bool {

@@ -154,6 +154,35 @@ impl PartialEq for Drawn {
     }
 }
 
+/// What the bead of a control does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hold {
+    Slide,
+    Switch,
+    Choice,
+}
+/// A slider, a switch or a choice whose moving part the compositor takes care of.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bead {
+    pub hold: Hold,
+    pub r: Rect,
+    /// The bead at rest.
+    pub at: Rect,
+    /// How thick the bar under it is, or how round its corners are.
+    pub q: f32,
+    /// Of a choice.
+    pub labels: Vec<String>,
+    /// The places it belongs to: the first, and how many.
+    pub spot: usize,
+    pub spots: usize,
+}
+impl Bead {
+    /// The places of a choice, or all there is.
+    pub fn cells(&self) -> Vec<Rect> {
+        self.r.inset(3.0, 3.0).columns(self.spots, 3.0)
+    }
+}
+
 /// Everything a view declares besides what it paints.
 #[derive(Default, Clone)]
 pub struct Out {
@@ -164,6 +193,7 @@ pub struct Out {
     /// The selection frame; it glides between places.
     pub ring: Option<(Rect, f32)>,
     pub sprites: Vec<Sprite>,
+    pub beads: Vec<Bead>,
     pub wave: Option<(Rect, Color)>,
     pub thumbs: Vec<(isize, Rect)>,
     /// Text too long for its place: it scrolls by.
@@ -198,8 +228,14 @@ pub enum Kind {
 }
 
 impl<'a, 'p> Ui<'a, 'p> {
+    /// With the colours of the theme, for what does not lie on clear glass.
     pub fn new(p: &'a mut Painter<'p>, st: &'a State, ctx: Ctx) -> Self {
-        Ui { p, st, c: st.pal, out: Out::default(), ctx }
+        Self::on(p, st, ctx, st.pal)
+    }
+    /// With the colours that suit a certain place.
+    pub fn on(p: &'a mut Painter<'p>, st: &'a State, ctx: Ctx, c: Palette) -> Self {
+        p.shared().halo.set(c.halo);
+        Ui { p, st, c, out: Out::default(), ctx }
     }
     pub fn style(size: f32, weight: u16, color: Color, align: Align) -> TextStyle {
         TextStyle { size, weight, align, color, wrap: false }
@@ -220,7 +256,13 @@ impl<'a, 'p> Ui<'a, 'p> {
         h
     }
     pub fn card(&self, r: Rect) {
-        self.p.fill(r, 16.0, self.c.card);
+        self.pane(r, 18.0, self.c.card, 0.22);
+    }
+    /// A small piece of glass that lies on something: a tile, a knob, the chosen item. `shine` is how
+    /// much light its edge catches.
+    pub fn pane(&self, r: Rect, radius: f32, col: Color, shine: f32) {
+        self.p.fill(r, radius, col);
+        self.p.stroke_light(r, radius, 1.0, &self.c.light(shine));
     }
     /// Make an area clickable.
     pub fn spot(&mut self, r: Rect, label: &str, glow: f32, act: Act) -> &mut Spot {
@@ -251,7 +293,7 @@ impl<'a, 'p> Ui<'a, 'p> {
             Kind::Quiet => (Color::BLACK.alpha(0.0), self.c.dim),
         };
         let q = (r.h / 2.0).min(14.0);
-        self.p.fill(r, q, bg);
+        self.pane(r, q, bg, if matches!(kind, Kind::Quiet) { 0.0 } else { 0.35 });
         match glyph {
             Some(gl) if label.is_empty() => self.p.icon(gl, r, 14.0, fg),
             Some(gl) => {
@@ -267,26 +309,22 @@ impl<'a, 'p> Ui<'a, 'p> {
     }
     /// The whole row is interactive. Padding positions only the switch itself.
     pub fn toggle(&mut self, r: Rect, pad: f32, radius: f32, on: bool, label: &str, act: Act) {
-        self.draw_toggle(r, pad, on);
+        let t = rect(r.right() - pad - 42.0, r.cy() - 12.0, 42.0, 24.0);
+        let at = rect(if on { t.right() - SWITCH_GAP - 24.0 } else { t.x + SWITCH_GAP }, t.y + 3.0, 24.0, 18.0);
+        self.bead(Bead { hold: Hold::Switch, r: t, at, q: 24.0, labels: vec![], spot: 0, spots: 1 });
         self.spot(r, label, radius, act).role = Role::Toggle(on);
     }
-    fn draw_toggle(&self, r: Rect, pad: f32, on: bool) {
-        let t = rect(r.right() - pad - 42.0, r.cy() - 12.0, 42.0, 24.0);
-        self.p.fill(t, 12.0, if on { self.c.accent } else { self.c.track });
-        let x = if on { t.right() - 12.0 } else { t.x + 12.0 };
-        self.p.circle(x, t.cy(), 8.5, if on { self.c.on_accent } else { self.c.dim });
-    }
-    /// A thick slider with an icon inside.
-    pub fn slider(&mut self, r: Rect, value: f32, glyph: Option<char>, label: &str, slide: Slide) {
+    /// A slider to hold by its bead, with an icon beside it.
+    pub fn slider(&mut self, mut r: Rect, value: f32, glyph: Option<char>, label: &str, slide: Slide) {
         let v = value.clamp(0.0, 1.0);
-        let q = r.h / 2.0;
-        self.p.fill(r, q, self.c.track);
-        let fill = rect(r.x, r.y, (r.h + (r.w - r.h) * v).max(r.h), r.h);
-        self.p.fill(fill, q, self.c.accent);
         if let Some(gl) = glyph {
-            self.p.icon(gl, rect(r.x, r.y, r.h, r.h), (r.h * 0.44).min(17.0), self.c.on_accent);
+            let i = r.cut_left((r.h * 0.9).round());
+            self.p.icon(gl, i, (r.h * 0.44).min(17.0), self.c.text);
         }
-        let s = self.spot(r, label, q, Act::Slide(slide));
+        let h = (r.h * 0.62).round();
+        let x = r.x + r.h / 2.0 + (r.w - r.h) * v;
+        self.bead(Bead { hold: Hold::Slide, r, at: rect(x - h * 0.72, r.cy() - h / 2.0, h * 1.44, h), q: (r.h * 0.17).round(), labels: vec![], spot: 0, spots: 1 });
+        let s = self.spot(r, label, r.h / 2.0, Act::Slide(slide));
         s.role = Role::Slider;
         s.glow = None;
         s.value = v;
@@ -294,14 +332,24 @@ impl<'a, 'p> Ui<'a, 'p> {
     pub fn segments(&mut self, r: Rect, items: &[(String, bool, Act)]) {
         self.p.fill(r, 12.0, self.c.well);
         let cells = r.inset(3.0, 3.0).columns(items.len(), 3.0);
+        match items.iter().position(|i| i.1) {
+            Some(on) => self.bead(Bead { hold: Hold::Choice, r, at: cells[on], q: 9.5, labels: items.iter().map(|i| i.0.clone()).collect(), spot: 0, spots: items.len() }),
+            None => items.iter().zip(&cells).for_each(|(i, cell)| self.center(&i.0, cell.inset(4.0, 0.0), 12.5, 400, self.c.dim)),
+        }
         for ((label, on, act), cell) in items.iter().zip(cells) {
-            if *on {
-                self.p.fill(cell, 9.5, self.c.raised);
-            }
-            self.center(label, cell.inset(4.0, 0.0), 12.5, if *on { 600 } else { 400 }, if *on { self.c.text } else { self.c.dim });
             let s = self.spot(cell, label, 9.5, act.clone());
             s.role = Role::Radio(*on);
         }
+    }
+    /// The next places belong to it.
+    fn bead(&mut self, mut b: Bead) {
+        b.spot = self.out.spots.len();
+        if !self.p.shared().beads.get() {
+            for part in [Part::Before, Part::After, Part::Rest, Part::Inside] {
+                paint_bead(self.p, &self.c, &b, part);
+            }
+        }
+        self.out.beads.push(b);
     }
     pub fn field(&mut self, r: Rect, f: Field, placeholder: &str, glyph: Option<char>, size: f32) {
         let on = self.st.field == Some(f);
@@ -401,6 +449,7 @@ pub fn letter(p: &Painter, c: &Palette, name: &str, r: Rect) {
 }
 
 pub fn draw_sprite(p: &Painter, c: &Palette, d: &Drawn, r: Rect) {
+    p.shared().halo.set(c.halo);
     match d {
         Drawn::Icon(b, o) => p.image_fit(b, r, *o),
         Drawn::Letter(n) => letter(p, c, n, r),
@@ -427,4 +476,60 @@ pub fn bytes(n: u64) -> String {
     };
     let s = if v >= 100.0 || u == "KB" { format!("{v:.0}") } else { format!("{v:.1}") };
     format!("{} {}", if smooth_core::i18n::decimal_comma() { s.replace('.', ",") } else { s }, smooth_core::i18n::tr(u))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Part {
+    /// What lies on the left of the bead, and on the right of it.
+    Before,
+    After,
+    Rest,
+    /// What is seen in it.
+    Inside,
+}
+/// Room between the bead of a switch and its ends.
+pub const SWITCH_GAP: f32 = 3.0;
+/// The bar under a bead: its place, and its colours before and after the bead.
+pub fn bar_of(c: &Palette, b: &Bead) -> (Rect, Color, Color) {
+    let i = if b.hold == Hold::Switch { 0.0 } else { (b.r.h - b.at.w) / 2.0 };
+    (rect(b.r.x + i, b.r.cy() - b.q / 2.0, b.r.w - i * 2.0, b.q), c.accent, c.track)
+}
+/// Paint one part of a bead where it belongs, as if it could not move. Beside a bead that rests in its place lies only as much
+/// as can be seen of it.
+pub fn paint_bead(p: &mut Painter, c: &Palette, b: &Bead, part: Part) {
+    let whole = p.shared().beads.get();
+    let (bar, done, left) = bar_of(c, b);
+    let label = |i: usize, cell: &Rect, weight: u16, col: Color| p.text(&b.labels[i], cell.inset(4.0, 0.0), TextStyle { size: 12.5, weight, align: Align::Center, color: col, wrap: false });
+    match (b.hold, part) {
+        // All of a switch has one colour.
+        (Hold::Switch, Part::Before | Part::After) => {
+            if whole || (part == Part::Before) == (b.at.cx() > b.r.cx()) {
+                p.fill(bar, b.q / 2.0, if part == Part::Before { done } else { left });
+            }
+        }
+        (Hold::Choice, Part::Before) => {
+            for (i, cell) in b.cells().iter().enumerate().filter(|(_, cell)| whole || (cell.cx() - b.at.cx()).abs() > 1.0) {
+                label(i, cell, 400, c.dim);
+            }
+        }
+        (Hold::Choice, Part::Inside) => {
+            for (i, cell) in b.cells().iter().enumerate().filter(|(_, cell)| whole || (cell.cx() - b.at.cx()).abs() <= 1.0) {
+                label(i, cell, 600, c.text);
+            }
+        }
+        (Hold::Choice, Part::Rest) => {
+            p.fill(b.at, b.q, c.raised);
+            p.stroke_light(b.at, b.q, 1.0, &c.light(0.6));
+        }
+        (Hold::Choice, Part::After) | (_, Part::Inside) => {}
+        (_, Part::Before) => p.fill(if whole { bar } else { rect(bar.x, bar.y, b.at.cx() - bar.x, bar.h) }, b.q / 2.0, done),
+        (_, Part::After) => p.fill(if whole { bar } else { rect(b.at.cx(), bar.y, bar.right() - b.at.cx(), bar.h) }, b.q / 2.0, left),
+        (_, Part::Rest) => {
+            let q = b.at.h / 2.0;
+            for (by, a) in [(1.6, 0.06), (0.8, 0.10)] {
+                p.fill(b.at.inset(-by, -by).offset(0.0, 0.8), q + by, Color::BLACK.alpha(a));
+            }
+            p.fill(b.at, q, Color::WHITE);
+        }
+    }
 }

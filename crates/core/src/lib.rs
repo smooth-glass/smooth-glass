@@ -11,6 +11,7 @@ pub mod i18n;
 pub mod ics;
 pub mod layout;
 pub mod looks;
+pub mod night_light;
 pub mod quickadd;
 pub mod release;
 pub mod removal;
@@ -22,7 +23,7 @@ pub mod toast;
 pub mod tray_menu;
 pub mod usage;
 
-pub use smooth_shapes::{color, geom, rect, Rect};
+pub use smooth_shapes::{color, geom, optics, rect, Rect};
 
 /// The one place the product name lives.
-pub const APP: &str = "Smooth";
+pub const APP: &str = "Smooth Glass";

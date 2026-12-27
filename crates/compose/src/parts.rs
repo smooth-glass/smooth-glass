@@ -3,12 +3,12 @@
 use crate::gfx::{Gfx, Layer};
 use crate::glass::{fade, go, put, span, ui_color};
 use crate::painter::TextStyle;
-use smooth_motion::Spring;
+use smooth_motion::{Animated, Spring};
 use smooth_shapes::color::Color;
 use smooth_shapes::{rect, Rect};
 use std::cell::Cell;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::UI::Composition::*;
 use windows_numerics::{Vector2, Vector3};
@@ -118,6 +118,173 @@ impl Frame {
     }
 }
 
+/// How a bead looks and how it gives. Sizes are physical pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Build {
+    /// The control it belongs to.
+    pub area: (f32, f32),
+    /// The bead at rest, and the radius of its corners.
+    pub size: (f32, f32),
+    pub radius: f32,
+    /// How much wider and higher it is while it is held, in parts of its size.
+    pub grow: (f32, f32),
+    /// What lies on both sides of it ends at its edge. For a switch instead: how far its middle goes, from off to on. Then the
+    /// first of the two pictures lies over all of the other, and is seen as much as it is on.
+    pub switch: Option<(f32, f32)>,
+    /// Room around the picture of the bead at rest, for its shadow.
+    pub margin: f32,
+}
+/// How much a moving bead gets longer and thinner, for each pixel it is ahead of itself, and how far that goes.
+const LONGER: (f32, f32) = (0.35, 0.35);
+const THINNER: (f32, f32) = (0.12, 0.16);
+/// How much larger things look through it while it is held.
+const ENLARGE: f32 = 0.1;
+
+impl Build {
+    /// Width and height as formulas of `p`.
+    fn formulas(&self) -> (String, String) {
+        let ((w, h), (gw, gh)) = (self.size, self.grow);
+        (format!("({w} * (1 + {gw} * p.g) + Min(Abs(p.cx - p.lg) * {}, {}))", LONGER.0, w * LONGER.1), format!("({h} * (1 + {gh} * p.g) - Min(Abs(p.cx - p.lg) * {}, {}))", THINNER.0, h * THINNER.1))
+    }
+    /// The same, worked out: how large it is, held as far as `g` and `ahead` of itself.
+    pub fn at(&self, g: f32, ahead: f32) -> (f32, f32) {
+        let ((w, h), (gw, gh)) = (self.size, self.grow);
+        (w * (1.0 + gw * g) + (ahead.abs() * LONGER.0).min(w * LONGER.1), h * (1.0 + gh * g) - (ahead.abs() * THINNER.0).min(h * THINNER.1))
+    }
+}
+/// The pictures a bead is put together from. All but the last three are as large as the control.
+pub struct Skin<'a> {
+    pub before: &'a CompositionSurfaceBrush,
+    pub after: &'a CompositionSurfaceBrush,
+    /// What is seen inside, if that is not in the last picture already.
+    pub inside: Option<&'a CompositionSurfaceBrush>,
+    /// The bead at rest, and as clear glass.
+    pub rest: &'a CompositionSurfaceBrush,
+    pub glass: &'a CompositionSurfaceBrush,
+}
+
+/// The part of a slider, a switch or a choice that is held and moved. At rest it is solid. Held it turns into a drop of clear
+/// glass that swells, and moving it gets longer. The compositor works all of it out from three numbers: where the bead is,
+/// where a slower one is that follows it, and how firmly it is held.
+pub struct Bead {
+    pub visual: ContainerVisual,
+    pub build: Build,
+    props: CompositionPropertySet,
+    /// `cx`, `lg`, `g`.
+    now: Cell<[Animated; 3]>,
+}
+const PULLS: [&HSTRING; 3] = [h!("cx"), h!("lg"), h!("g")];
+
+impl Bead {
+    pub fn new(gfx: &Gfx, build: Build, skin: &Skin, x: f32) -> Result<Bead> {
+        let c = &gfx.compositor;
+        let props = c.CreatePropertySet()?;
+        for (n, v) in PULLS.iter().zip([x, x, 0.0]) {
+            props.InsertScalar(n, v)?;
+        }
+        let expr = |e: String| -> Result<ExpressionAnimation> {
+            let e = c.CreateExpressionAnimationWithExpression(&HSTRING::from(e))?;
+            e.SetReferenceParameter(h!("p"), &props)?;
+            Ok(e)
+        };
+        let (w, h) = build.formulas();
+        let mid = build.area.1 / 2.0;
+        let visual = c.CreateContainerVisual()?;
+        visual.SetSize(v2(build.area.0, build.area.1))?;
+        let kids = visual.Children()?;
+        let whole = |b: &CompositionSurfaceBrush| -> Result<SpriteVisual> {
+            let v = c.CreateSpriteVisual()?;
+            v.SetSize(v2(build.area.0, build.area.1))?;
+            v.SetBrush(b)?;
+            Ok(v)
+        };
+        if let Some((off, on)) = build.switch {
+            kids.InsertAtTop(&whole(skin.after)?)?;
+            let v = whole(skin.before)?;
+            v.StartAnimation(h!("Opacity"), &expr(format!("Clamp((p.cx - {off}) / {}, 0, 1)", on - off))?)?;
+            kids.InsertAtTop(&v)?;
+        } else {
+            // Only what is beside the bead, for it can be seen through.
+            for (b, side, e) in
+                [(skin.before, h!("RightInset"), format!("Clamp({0} - p.cx + {w} / 2, 0, {0})", build.area.0)), (skin.after, h!("LeftInset"), format!("Clamp(p.cx + {w} / 2, 0, {0})", build.area.0))]
+            {
+                let v = whole(b)?;
+                let clip = c.CreateInsetClip()?;
+                clip.StartAnimation(side, &expr(e)?)?;
+                v.SetClip(&clip)?;
+                kids.InsertAtTop(&v)?;
+            }
+        }
+        // It fades away as the glass takes its place.
+        let around = |b: &CompositionSurfaceBrush, m: f32, seen: &str| -> Result<SpriteVisual> {
+            let v = c.CreateSpriteVisual()?;
+            v.SetBrush(b)?;
+            v.StartAnimation(h!("Offset"), &expr(format!("Vector3(p.cx - {w} / 2 - {m}, {mid} - {h} / 2 - {m}, 0)"))?)?;
+            v.StartAnimation(h!("Size"), &expr(format!("Vector2({w} + {0}, {h} + {0})", m * 2.0))?)?;
+            v.StartAnimation(h!("Opacity"), &expr(seen.into())?)?;
+            Ok(v)
+        };
+        kids.InsertAtTop(&around(skin.rest, build.margin, "Clamp(1 - p.g * 1.2, 0, 1)")?)?;
+        if let Some(b) = skin.inside {
+            let geo = c.CreateRoundedRectangleGeometry()?;
+            geo.StartAnimation(h!("Offset"), &expr(format!("Vector2(p.cx - {w} / 2, {mid} - {h} / 2)"))?)?;
+            geo.StartAnimation(h!("Size"), &expr(format!("Vector2({w}, {h})"))?)?;
+            let q = format!("Min({} * (1 + Max(p.g, 0)), {h} / 2)", build.radius);
+            geo.StartAnimation(h!("CornerRadius"), &expr(format!("Vector2({q}, {q})"))?)?;
+            let body = c.CreateContainerVisual()?;
+            body.SetSize(v2(build.area.0, build.area.1))?;
+            body.SetClip(&c.CreateGeometricClipWithGeometry(&geo)?)?;
+            let v = whole(b)?;
+            v.StartAnimation(h!("CenterPoint"), &expr(format!("Vector3(p.cx, {mid}, 0)"))?)?;
+            v.StartAnimation(h!("Scale"), &expr(format!("Vector3(1 + {ENLARGE} * p.g, 1 + {ENLARGE} * p.g, 1)"))?)?;
+            body.Children()?.InsertAtTop(&v)?;
+            kids.InsertAtTop(&body)?;
+        }
+        kids.InsertAtTop(&around(skin.glass, 0.0, "Clamp(p.g * 1.4, 0, 1)")?)?;
+        Ok(Bead { visual, build, props, now: Cell::new([Animated::new(x), Animated::new(x), Animated::new(0.0)]) })
+    }
+    fn send(&self, i: usize, to: f32, on: Option<Spring>) -> Result<()> {
+        let mut all = self.now.get();
+        if all[i].target() == to {
+            return Ok(());
+        }
+        let c = self.props.Compositor()?;
+        crate::glass::drive(&c, &self.props, PULLS[i], &mut all[i], to, on, Instant::now())?;
+        self.now.set(all);
+        Ok(())
+    }
+    /// Its middle goes to `x`, and it follows itself there on a softer spring.
+    pub fn go(&self, x: f32, on: Option<Spring>, soft: Option<Spring>) -> Result<()> {
+        self.send(0, x, on)?;
+        self.send(1, x, soft)
+    }
+    pub fn hold(&self, held: bool, on: Option<Spring>) -> Result<()> {
+        self.send(2, held as u8 as f32, on)
+    }
+    pub fn held(&self) -> bool {
+        self.now.get()[2].target() > 0.5
+    }
+    /// Take over from one that looked different, wherever that is in its movement.
+    pub fn resume(&self, old: &Bead, on: Option<Spring>) -> Result<()> {
+        let now = Instant::now();
+        for (i, a) in old.now.get().into_iter().enumerate() {
+            self.send(i, a.value(now), None)?;
+            self.send(i, a.target(), on)?;
+        }
+        Ok(())
+    }
+    /// Fade out towards the edges of a scrolled view, like the strips under it. `y` is its place on the scroller.
+    pub fn soften(&self, scroller: &Visual, y: f32, view: f32, soft: f32) -> Result<()> {
+        let mid = y + self.build.area.1 / 2.0;
+        let e = self
+            .visual
+            .Compositor()?
+            .CreateExpressionAnimationWithExpression(&HSTRING::from(format!("Clamp(({mid} + s.Offset.Y) / {soft}, 0, 1) * Clamp(({} - s.Offset.Y) / {soft}, 0, 1)", view - mid)))?;
+        e.SetReferenceParameter(h!("s"), scroller)?;
+        self.visual.StartAnimation(h!("Opacity"), &e)
+    }
+}
+
 /// Bars that dance to the music.
 pub struct Wave {
     pub visual: ShapeVisual,
@@ -175,22 +342,23 @@ impl Wave {
 /// A line of text too long for its place, passing by with soft edges.
 pub struct Marquee {
     pub visual: SpriteVisual,
-    _text: Layer,
+    text: Layer,
     _mask: Layer,
+    /// How long one round of the text is, and the size and scale of what is seen of it.
+    size: (f32, f32, f32, f32),
 }
 impl Marquee {
+    /// The edge on the left lies before the text, so its first letter is whole at rest.
+    const SOFT: f32 = 8.0;
     pub fn new(gfx: &Rc<Gfx>, r: Rect, scale: f32, text: &str, style: TextStyle) -> Result<Marquee> {
         let c = &gfx.compositor;
-        // The edge on the left lies before the text, so its first letter is whole at rest.
-        const SOFT: f32 = 8.0;
+        const SOFT: f32 = Marquee::SOFT;
         let r = rect(r.x - SOFT * scale, r.y, r.w + SOFT * scale, r.h);
         let one = gfx.shared.measure(text, style.size, style.weight, None).0.ceil() + 36.0;
         let (w, h) = (r.w / scale, r.h / scale);
         let line = gfx.layer()?;
-        line.paint(one + w, h, scale, |p| {
-            p.text(text, rect(SOFT, 0.0, one, h), style);
-            p.text(text, rect(SOFT + one, 0.0, one, h), style);
-        })?;
+        let size = (one, w, h, scale);
+        Self::write(&line, size, text, style)?;
         let mask = gfx.layer()?;
         mask.paint(w, h, scale, |p| {
             let white = Color::WHITE;
@@ -213,7 +381,17 @@ impl Marquee {
         a.SetDuration(span(Duration::from_secs_f32(rest + go)))?;
         a.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
         line.brush().StartAnimation(h!("Offset.X"), &a)?;
-        Ok(Marquee { visual, _text: line, _mask: mask })
+        Ok(Marquee { visual, text: line, _mask: mask, size })
+    }
+    fn write(line: &Layer, (one, w, h, scale): (f32, f32, f32, f32), text: &str, style: TextStyle) -> Result<()> {
+        line.paint(one + w, h, scale, |p| {
+            p.text(text, rect(Self::SOFT, 0.0, one, h), style);
+            p.text(text, rect(Self::SOFT + one, 0.0, one, h), style);
+        })
+    }
+    /// The same text in other colours. It goes on where it is.
+    pub fn again(&self, text: &str, style: TextStyle) -> Result<()> {
+        Self::write(&self.text, self.size, text, style)
     }
 }
 

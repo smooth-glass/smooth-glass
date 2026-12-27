@@ -22,12 +22,14 @@ use smooth_core::usage::{self, Turn};
 use smooth_core::{rect, Rect};
 use smooth_motion::{Motion, Speed, Style};
 use smooth_platform as os;
+use smooth_platform::image::Pixels;
 use smooth_platform::{audio, keys, media, net, notify, power, taskbar, tray, util, wins};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{Receiver, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::Result;
 use windows::Win32::System::WinRT::*;
@@ -64,6 +66,10 @@ pub enum Tick {
     Switcher,
     Apps,
     Files,
+    NightLight,
+    NightLightRead,
+    /// What a slider was moved to goes into effect.
+    Slide,
     Towns,
     Rescan,
     Weather,
@@ -163,10 +169,15 @@ pub struct App {
     pub screens: Vec<Overlay>,
     pub shown: Shown,
     pub dirty: u32,
+    /// Where a slider was moved to, if that has not gone into effect yet, and when the last time it did was.
+    pub slid: Option<(Slide, f32)>,
+    pub slid_at: Option<Instant>,
+    pub night_light: smooth_core::night_light::Switch,
     timers: Vec<(Tick, Instant)>,
     pub unsaved: Unsaved,
     lister: wins::Lister,
-    walls: HashMap<isize, Rc<Bitmap>>,
+    /// The desktop as it is, for the glass to show.
+    sharp: HashMap<isize, Arc<Pixels>>,
     /// How full each limit was at the last look: account, limit, length.
     used_up: HashMap<(String, String, i64), f32>,
     /// When T3 Code last wrote something.
@@ -234,6 +245,7 @@ pub struct App {
     /// The pins the order of the apps was made for.
     pins_were: Vec<String>,
     quit: bool,
+    frame: Option<crate::frame::Frame>,
 }
 
 pub fn file(name: &str) -> PathBuf {
@@ -254,6 +266,7 @@ impl App {
         let (link, rx) = Link::new(host);
         let gfx = Gfx::new()?;
         gfx.shared.set_family(&cfg.look.font);
+        crate::surface::try_beads(&gfx);
         let mut st = State::new(cfg, look);
         st.user = util::user_name();
         st.todos = store::load(&file("todos.json"));
@@ -286,10 +299,13 @@ impl App {
             screens: vec![],
             shown: Shown::default(),
             dirty: topic::ALL,
+            slid: None,
+            slid_at: None,
+            night_light: Default::default(),
             timers: vec![],
             unsaved: Unsaved::default(),
             lister: wins::Lister::default(),
-            walls: HashMap::new(),
+            sharp: HashMap::new(),
             used_up: HashMap::new(),
             agents_at: None,
             hover: None,
@@ -331,6 +347,7 @@ impl App {
             memory: store::load(&crate::update::memory_file()),
             pins_were: vec![],
             quit: false,
+            frame: None,
         };
         a.tidy();
         if a.st.stash.forget_codes() {
@@ -372,6 +389,11 @@ impl App {
     }
     pub fn after(&mut self, t: Tick, ms: u64) {
         self.at(t, Instant::now() + Duration::from_millis(ms));
+    }
+    /// Windows keeps night light in a way we do not know: its own page has to do.
+    pub fn no_night_light(&mut self) {
+        self.night_light = Default::default();
+        smooth_platform::util::open("ms-settings:nightlight");
     }
     /// Do this `ms` from now, however often it was asked for before.
     pub fn later(&mut self, t: Tick, ms: u64) {
@@ -438,8 +460,25 @@ impl App {
         let now = Instant::now();
         let mut next = None::<Instant>;
         for s in &mut self.screens {
-            if let Some(t) = s.tick(now) {
+            // First of all, for glass that loses its moving pictures needs still ones in the same breath.
+            let live = self.st.cfg.look.live && !self.run.hands_off;
+            let mut f = s.follow(&self.link, live, now);
+            let mut t = s.tick(now);
+            if s.recolour(&self.st, self.motion) {
+                t = s.tick(now);
+                f = s.follow(&self.link, live, now);
+            }
+            for t in [t, f].into_iter().flatten() {
                 next = Some(next.map_or(t, |n| n.min(t)));
+            }
+            for a in s.asks.drain(..) {
+                jobs::edge(&self.link, a);
+            }
+            if let Some(x) = s.soften.take() {
+                jobs::soften(&self.link, x);
+            }
+            if let Some(l) = s.look.take() {
+                jobs::behind(&self.link, l);
             }
         }
         self.timers.iter().map(|t| t.1).chain(next).min()
@@ -452,6 +491,7 @@ impl App {
         }
         // The graphics device can be taken away at any time: a driver update, a crash, sleep.
         if failed && self.gfx.recover() {
+            self.card_lost();
             for s in &mut self.screens {
                 s.recover_thumbs();
             }
@@ -618,7 +658,7 @@ impl App {
                 }
             }
             Tick::Reveal => {
-                if let Some(s) = self.screens.iter().find(|s| s.side != Side::Here && !self.covered.contains(&s.m.id) && self.at_edge(s)) {
+                if let Some(s) = self.screens.iter().find(|s| s.side != Side::Here && !self.tucked(s.m.id) && !self.covered.contains(&s.m.id) && self.at_edge(s)) {
                     self.revealed = Some(s.m.id);
                     self.look_around();
                 }
@@ -638,6 +678,24 @@ impl App {
                     jobs::files(&self.link, q);
                 }
             }
+            Tick::NightLightRead => {
+                self.st.night_light = os::night_light::active();
+                self.dirty |= topic::VIEW;
+            }
+            Tick::NightLight => {
+                self.st.night_light = os::night_light::active();
+                self.dirty |= topic::VIEW;
+                let Some(on) = self.st.night_light else { return self.no_night_light() };
+                if let Some(target) = self.night_light.next_write(on) {
+                    if os::night_light::set_active(target).is_none() {
+                        return self.no_night_light();
+                    }
+                    // Windows takes a moment. Clicks until then are added up.
+                    self.after(Tick::NightLightRead, 350);
+                    self.after(Tick::NightLight, 2_000);
+                }
+            }
+            Tick::Slide => self.slid_to(),
             Tick::Towns => {
                 let q = self.st.draft(Field::Town).trim().to_string();
                 if q.chars().count() >= 2 {
@@ -926,7 +984,7 @@ impl App {
                 let new = t.as_ref().and_then(|t| t.cover.clone());
                 match new {
                     Some(p) => {
-                        if !st.cover.as_ref().is_some_and(|c| std::sync::Arc::ptr_eq(&c.0, &p)) {
+                        if !st.cover.as_ref().is_some_and(|c| Arc::ptr_eq(&c.0, &p)) {
                             let tint = smooth_core::color::accent(&p.rgba());
                             st.cover = Some((p.clone(), Bitmap::new(p.w, p.h, p.bgra.clone()), tint));
                         }
@@ -981,14 +1039,21 @@ impl App {
             }
             Msg::Notes(e) => self.notes(e),
             Msg::Tray(e) => self.tray(e),
-            Msg::Windows(wins::Change::List) => self.after(Tick::Windows, 40),
+            Msg::Windows(wins::Change::List) => {
+                self.stir();
+                self.after(Tick::Windows, 40);
+            }
             Msg::Windows(wins::Change::Foreground) => {
+                self.stir();
                 self.tray_foreground(false);
                 if self.game {
                     self.after(Tick::Windows, 40);
                 }
             }
-            Msg::Windows(wins::Change::Moved) => self.after(Tick::Look, 60),
+            Msg::Windows(wins::Change::Moved) => {
+                self.screens.iter().for_each(|s| s.moved());
+                self.after(Tick::Look, 20);
+            }
             Msg::Windows(wins::Change::Bubble(h)) => {
                 self.bubble.0 = h;
                 if self.bubble.1.window(Instant::now()) {
@@ -1147,11 +1212,39 @@ impl App {
                     self.agents(now);
                 }
             }
-            Msg::Wallpaper(small, accent, blurred) => {
+            Msg::Edge(number, p) => {
+                for s in &mut self.screens {
+                    if s.curve(number, &p) {
+                        break;
+                    }
+                }
+            }
+            Msg::Live(monitor, part, state) => {
+                if let Some(s) = self.screens.iter_mut().find(|s| s.m.id == monitor) {
+                    s.live(part, state);
+                }
+            }
+            Msg::Sampled(monitor, part, seen) => {
+                if let Some(s) = self.screens.iter_mut().find(|s| s.m.id == monitor) {
+                    s.sampled(part, seen);
+                }
+            }
+            Msg::CardLost => self.card_lost(),
+            Msg::Softened(monitor, new) => {
+                if let Some(s) = self.screens.iter_mut().find(|s| s.m.id == monitor) {
+                    s.softened(new);
+                }
+            }
+            Msg::Behind(monitor, seen) => {
+                if let Some(s) = self.screens.iter_mut().find(|s| s.m.id == monitor) {
+                    s.looked(seen);
+                }
+            }
+            Msg::Wallpaper(small, accent, sharp) => {
                 st.wallpaper = Some(Bitmap::new(small.w, small.h, small.bgra));
-                self.walls = blurred.into_iter().map(|(id, p)| (id, Bitmap::new(p.w, p.h, p.bgra))).collect();
                 let accent = accent.unwrap_or(smooth_core::color::rgb(0x7aa2f7));
-                let glass = !self.walls.is_empty();
+                self.sharp = sharp.into_iter().map(|(id, p)| (id, Arc::new(p))).collect();
+                let glass = !self.sharp.is_empty();
                 if accent != st.accent || glass {
                     st.accent = accent;
                     self.look();
@@ -1197,26 +1290,50 @@ impl App {
             },
             reduced: !sys.animations,
         };
-        self.st.pal = Palette::new(dark, accent, cfg.look.tint);
+        self.st.pal = Palette::new(dark, accent, cfg.look.shade);
+        self.st.tone = accent;
+        self.frame();
+        crate::diag::set(self.st.cfg.general.diagnose && !self.run.hands_off);
+    }
+    /// The driver of the graphics card had to be started again. Whether that was our doing nobody can tell, so whatever goes on
+    /// drawing there is switched off, and stays off until the user wants it back.
+    fn card_lost(&mut self) {
+        if self.st.cfg.look.live || self.st.cfg.look.frame {
+            crate::pace::note("glass.log", "moving glass is switched off, because the graphics driver was started again");
+            self.set(|c| (c.look.live, c.look.frame) = (false, false));
+        }
+    }
+    /// Glass around the window in use, where that is wanted.
+    fn frame(&mut self) {
+        let look = &self.st.cfg.look;
+        if !look.frame || self.solid() || self.run.hands_off {
+            self.frame = None;
+            return;
+        }
+        let pals = [false, true].map(|dark| if dark == self.st.pal.dark { self.st.pal } else { Palette::new(dark, self.st.tone, look.shade) });
+        let style = crate::frame::Style { pals, dark: self.st.pal.dark, adapt: look.adapt, blur: 2.0 + 30.0 * look.blur };
+        match &self.frame {
+            Some(f) => f.style(style),
+            None => self.frame = crate::frame::Frame::start(style, &self.link),
+        }
     }
     /// Without transparency in Windows there is nothing to blur.
     fn solid(&self) -> bool {
         !self.st.look.transparency || self.st.cfg.look.glass == Glass::Solid
     }
     fn wallpaper_glass(&self) -> bool {
-        self.st.cfg.look.glass == Glass::Wallpaper || (self.st.cfg.look.glass == Glass::Live && !util::win11())
+        self.st.cfg.look.glass == Glass::Wallpaper
     }
     pub fn restyle(&mut self) {
         let solid = self.solid();
         let use_wall = self.wallpaper_glass();
         for s in &mut self.screens {
-            let wall = self.walls.get(&s.m.id).filter(|_| use_wall);
-            let _ = s.restyle(&self.st, self.motion, solid, wall);
+            let _ = s.restyle(&self.st, self.motion, solid, use_wall, self.sharp.get(&s.m.id));
         }
         self.dirty = topic::ALL;
     }
     pub fn wallpaper(&self) {
-        let v = if self.wallpaper_glass() { self.screens.iter().map(|s| (s.m.id, s.m.x, s.m.y, s.m.w, s.m.h)).collect() } else { vec![] };
+        let v = if !self.solid() { self.screens.iter().map(|s| (s.m.id, s.m.x, s.m.y, s.m.w, s.m.h)).collect() } else { vec![] };
         let main = self.screens.first().map_or((0, 0), |s| (s.m.x + s.m.w / 2, s.m.y + s.m.h / 2));
         jobs::wallpaper(&self.link, main, v);
     }
@@ -1257,6 +1374,7 @@ impl App {
         };
         if same {
             if self.gfx.recover() {
+                self.card_lost();
                 for s in &mut self.screens {
                     s.recover_thumbs();
                 }
@@ -1428,6 +1546,8 @@ impl App {
         }
         if tasks != st.tasks || list != st.wins {
             self.dirty |= topic::APPS;
+            // Another title often means another page in the window.
+            self.screens.iter_mut().for_each(|s| s.stir(Instant::now()));
         }
         st.attention.retain(|h| owner.contains_key(h));
         (st.wins, st.owner, st.tasks) = (list, owner, tasks);
@@ -1443,6 +1563,14 @@ impl App {
         }
     }
 
+    /// The glass has to look again at what is behind it, without waiting to hear what has changed.
+    fn stir(&mut self) {
+        let now = Instant::now();
+        for s in &mut self.screens {
+            s.stir(now);
+        }
+    }
+
     /// Step aside on screens where something covers everything; respect the Start and switcher preferences in games.
     pub fn look_around(&mut self) {
         let foreground = wins::foreground();
@@ -1450,6 +1578,9 @@ impl App {
         let front = if self.game && self.panel().is_some() && self.before != 0 && self.screens.iter().any(|s| s.input == foreground) { self.before } else { foreground };
         let mut covered: Vec<isize> = vec![];
         self.reached.clear();
+        for s in &mut self.screens {
+            s.note_windows(&self.st);
+        }
         for s in &self.screens {
             let reaches = |w: &wins::Win| !w.minimized && wins::reaches(w.hwnd, s.m.id, s.area(&self.st));
             if self.st.cfg.bar.hide == Hide::Covered && self.st.wins.iter().any(reaches) {
@@ -1505,9 +1636,10 @@ impl App {
             let full = self.covered.contains(&id) || self.game && self.covered.is_empty();
             self.screens[n].keep_off(&self.st, full);
             let s = &self.screens[n];
-            let away = full || self.st.cfg.bar.hide == Hide::Always || self.reached.contains(&id);
+            let tucked = !full && self.tucked(id);
+            let away = full || tucked || self.st.cfg.bar.hide == Hide::Always || self.reached.contains(&id);
             // It does not leave from under the pointer, except for something that is full screen.
-            if away && !full && s.side == Side::Here && self.revealed.is_none() && self.near(s) {
+            if away && !full && !tucked && s.side == Side::Here && self.revealed.is_none() && self.near(s) {
                 self.revealed = Some(id);
                 self.after(Tick::Look, 400);
             }
@@ -1518,10 +1650,11 @@ impl App {
             // A screenshot preview can float above the pill while the other islands stay hidden.
             let shot = panel.is_some() && self.panel() == Some(&What::Shot);
             // Nor does the pill, while it is pointed at.
-            let pointed = s.side == Side::Pill && matches!(self.hover, Some((w, Slot::Bar(Island::Pill), _)) if w == s.input);
+            let pointed = matches!(s.side, Side::Pill | Side::CornerPill) && matches!(self.hover, Some((w, Slot::Bar(Island::Pill), _)) if w == s.input);
             let side = Side::of(Scene {
                 away,
-                revealed: self.revealed == Some(id),
+                tucked,
+                revealed: self.revealed == Some(id) && !tucked,
                 used: panel == Some(false) && !shot || panel.is_none() && menu,
                 middle: panel == Some(true) || cargo || self.shown.picker.as_ref().is_some_and(|p| p.monitor == id),
                 news: pointed || shot || self.news(full),
@@ -1535,6 +1668,10 @@ impl App {
                 self.after(Tick::Look, 400);
             }
         }
+    }
+    /// Was the bar of this screen put away by hand? Then only its button brings it back.
+    pub fn tucked(&self, monitor: isize) -> bool {
+        self.st.cfg.bar.tucks() && self.st.tucked.contains(&monitor)
     }
     /// Has the pill something to say that is worth coming out for? Over a video only the volume is.
     fn news(&self, full: bool) -> bool {
@@ -1710,6 +1847,7 @@ impl App {
                 self.st.now = util::local_now();
             }
             What::Quick(q) => {
+                self.st.night_light = os::night_light::active();
                 let _ = self.to.power.send(power::Pick::Refresh);
                 let _ = self.to.light.send(power::Cmd::Refresh);
                 match q {
@@ -2034,8 +2172,8 @@ impl App {
         self.after(Tick::Clean, 40_000);
         let own = own.to_string();
         match news {
-            Some(News::Updated) => self.say_update(&tr("Smooth is now {}").replace("{}", &own), tr("Click to see what is new")),
-            Some(News::Failed(v)) => self.say_update(&tr("Smooth {} did not start").replace("{}", &v), &tr("So this is {} again").replace("{}", &own)),
+            Some(News::Updated) => self.say_update(&tr("Smooth Glass is now {}").replace("{}", &own), tr("Click to see what is new")),
+            Some(News::Failed(v)) => self.say_update(&tr("Smooth Glass {} did not start").replace("{}", &v), &tr("So this is {} again").replace("{}", &own)),
             None => {}
         }
     }
@@ -2080,7 +2218,7 @@ impl App {
             if looking {
                 return;
             }
-            self.say_update(&tr("Smooth {} is here").replace("{}", &v.to_string()), tr("Click to see what is new"));
+            self.say_update(&tr("Smooth Glass {} is here").replace("{}", &v.to_string()), tr("Click to see what is new"));
         }
     }
     /// A timer goes on in the next copy.
@@ -2114,7 +2252,29 @@ impl App {
         }
         self.unsaved.config = true;
         self.after(Tick::Save, 400);
-        if was.look != now.look || was.general.language != now.general.language {
+        // Someone is trying out sliders: this has to be quick.
+        let mut look = was.clone();
+        (look.look.blur, look.look.shade) = (now.look.blur, now.look.shade);
+        if look == now {
+            self.look();
+            for s in &mut self.screens {
+                s.tune(&self.st);
+            }
+            self.dirty |= topic::VIEW;
+            return;
+        }
+        // These two have nothing to do with how the glass looks that is there already.
+        let mut look = was.look.clone();
+        (look.live, look.frame) = (now.look.live, now.look.frame);
+        if was.look != now.look {
+            self.frame();
+            self.stir();
+            self.dirty |= topic::VIEW;
+        }
+        if was.general.diagnose != now.general.diagnose {
+            crate::diag::set(now.general.diagnose && !self.run.hands_off);
+        }
+        if look != now.look || was.general.language != now.general.language {
             if was.look.font != now.look.font {
                 self.gfx.shared.set_family(&now.look.font);
             }
@@ -2134,7 +2294,7 @@ impl App {
         }
         let g = |c: &Config| {
             let g = &c.general;
-            (g.replace_taskbar, g.win_key, g.alt_tab, g.media_keys, g.clips_key && c.feeds.clipboard, c.home.notifications, c.bar.reserve_space, c.bar.hide)
+            (g.replace_taskbar, g.win_key, g.alt_tab, g.media_keys, g.clips_key && c.feeds.clipboard, c.home.notifications, c.bar.reserve_space, c.bar.hide, c.bar.tuck)
         };
         if g(&was) != g(&now) {
             self.take_over();

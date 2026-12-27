@@ -1,4 +1,8 @@
-# How Smooth works
+# How Smooth Glass works
+
+Most of this was written for [Smooth](https://github.com/fursonek/smooth) by fursonek and its contributors, and still holds. The parts about the glass, about
+what moves behind it, about its cost and about the glass around other windows describe what Smooth Glass has changed. The crates keep their
+names (`smooth-core` and so on), so that changes of the original can still be merged.
 
 This is the map: what the parts are, which rules hold them together, and the reasons that cannot be read from the code.
 
@@ -40,21 +44,68 @@ Above the painted content come live window pictures from the window manager (`co
 
 ## Glass
 
-A `Glass` is a backdrop, a tint, a rim, a shadow and content. All of them are tied by expressions to **five numbers in one property
+A `Glass` is a picture of what is behind, a tint, a rim, a shadow and content. All of them are tied by expressions to **five numbers in one property
 set**: x, y, width, height, corner radius. The springs run on those numbers. The parts cannot drift apart while the shape
 changes, because none of them has a size of its own.
 
-Three backdrops: *live* (blurred windows behind, from the host backdrop brush), *wallpaper* (a blurred picture painted once, the
-cheapest that still looks like glass) and *solid* (also used when Windows is told to show no transparency).
+The light comes from the upper left and leaves at the lower right (`Palette::light`). The rim takes it in full, and three fainter rings inside
+(`BEVEL`) round the edge off. Tiles, knobs and chosen items catch the same light when they are painted (`Ui::pane`).
 
-The live backdrop shows what is behind the *window*, never the glass below in the same window. So a menu, which opens over panels, has a second
-blur between backdrop and tint that takes care of those (`Glass::over`).
+The glass shows a picture of what is behind it, not the backdrop brush of Windows. That one comes with a blur of its own that cannot be changed,
+does not reach the edge, and on some machines shows nothing at all. A `Scenery` is that picture twice: sharp at half size, and as the middle of
+the glass shows it, blurred as far as the user likes (`Lens`). The blurred one is a sprite that lies still on the screen while the glass moves
+over it (`Glass::lens`), so moving costs nothing.
+
+The curved edge bends what is behind it (`shapes::optics`): a superellipse profile and Snell's law, with an index of its own for blue, green and
+red, so that lines get coloured seams. It is a little soft at the rim and gets softer all the
+way in, through pictures each more blurred than the one before, so it has no seam with the middle. How much of
+the light the rim mirrors instead of letting it through follows Fresnel; what it mirrors is what stands beside the glass.
+
+The moving part of a slider, a switch or a choice is a `parts::Bead`. At rest it is solid; held it is a drop of clear glass that swells and
+gets longer as it moves. Its picture, with the bent bar in it (`optics::bead`), is worked out once. The compositor does the rest from
+three numbers: where the bead is, where a slower one is that follows it, and how firmly it is held. If the compositor does not take the
+formulas (`try_beads`), the controls are painted at rest, as in the pictures of `--render`.
+The compositor has no effect that displaces a picture and takes no shaders of our own, so the edge is worked out on a thread of its own: once when
+the glass lies still, and one after the other at half the size while it opens or is dragged. The picture is tied to the shape of the glass, so one
+for a moment ago still fits. The first one is painted before the glass is shown.
+
+Where the picture comes from: looks that leave our windows out of a picture of the screen for a frame or two (`win::without`), one at a time. There
+are two places to look at (`Gaze`): the open panel with some space around it, and the strip along the whole edge that the bar is in. All islands go
+by the strip, so they cannot disagree. Looks come once a second at most while something changes, then less and less often, down to every 2 s; over the bare
+desktop they stop altogether. When windows come, go or move, `Overlay::stir` asks for looks again. The pictures stay in memory only.
+
+Glass must not appear with the wrong picture and correct itself later. So before a panel opens or grows, `Shoot` takes a picture of its place, and
+wherever other glass of ours is in the way (the panel that was open until now, or the bar), it puts in what is known to be behind that.
+Before a hidden bar comes back, `Overlay::foresee` does the same for the strip. Only where nothing is known the desktop picture has to do. `Sight`
+decides which picture a piece of glass shows. When it turns light or dark, its picture, its edge, its rim and its letters go over together (`SHIFT`), the
+letters a little ahead, and then it stays that way for a while (`STAY`).
+
+Glass has no colour of its own unless the user gives it some (`look.shade`). It is light or dark, and its letters the other way round, after what is
+behind it (`Lens::suit`, `look.adapt`); the theme decides in between, and it takes a clear difference to change back. So white stays white
+instead of being held down to grey for the sake of white letters. A `Palette` therefore belongs to a surface, not to the program.
+`Palette::through` holds back only what comes close to the colour of the text. Where a letter would still be below 4.5:1, a shade in the colour of the
+place goes around it (`Palette::halo`), only as strong as needed; mostly there is none. Faint letters are written more strongly there. It comes and goes in small steps on the page as it stands (`Palette::toward`), never with
+another page that fades in: behind a film that made all letters blink. `Mood` decides when: more shade at once, less after five calm
+seconds. Light glass is only for what is light nearly everywhere (`Palette::suits_light`) and has not moved for 2.5 s, and it turns dark at
+once when that is over: in front of black it is a grey slab. So it stays dark in front of a film. On something nearly white the rim and the tiles are
+drawn with a trace of shade, as light would not be seen. The shadow is faint and has a hole where the glass is.
+
+The background can also be the *wallpaper* only, without any looks, or *solid* (also used when Windows is told to show no transparency).
 
 ## Movement
 
 `motion` describes springs by angular frequency and damping, and keeps an exact model of each one that runs. When a movement is
 interrupted, the model supplies the position and the velocity at that moment and the next spring starts from there. This avoids asking
 the compositor, whose answer would be a frame old.
+
+An island that opens into a panel or closes again also gets a push (`Motion::give`, `Glass::give`): its width runs ahead and its
+height hangs back for a moment, as something soft does that keeps its volume. Only the numbers of the outline are pushed, so the
+picture behind the glass and the text on it are not stretched. The strength and the springs are those of the island in
+networkchannel/smooth-liquid-glass.
+
+A slider moves its bead in the compositor at once; what it stands for follows at most 30 times a second (`App::slide`). The blur and
+the tint do not go through `restyle` for that but through `Overlay::tune`: the tint is one brush and the edge, the blur is worked
+out on another thread, and nothing is painted again.
 
 Measured, because the documentation says otherwise: what the Windows spring animation calls `Period` is `1/ω`, not the time of one
 oscillation.
@@ -83,13 +134,68 @@ testing, keyboard focus, hover frames and screen readers. There is no tree of wi
 Everything that changes has a topic (a bit). A message sets bits, and a surface repaints if it cares about one of them. Long lists are
 painted in strips, only near what is visible.
 
-Direct2D draws into composition surfaces. The device is WARP, Windows' software rasteriser: the pictures are small and
-rarely change, and on the computer this was written on the driver of a hardware device alone took the program from 31 to 110 MB. The blur, the springs and the blending are done by
-the compositor on the graphics card either way. The device can be lost at any time, so everything on it can be rebuilt.
+Direct2D draws into composition surfaces, on WARP, Windows' software rasteriser: a page is a few milliseconds, once. On the graphics card
+it was no faster, and the driver alone took more memory than the rest of the program. Only the moving glass is
+drawn on the card, with a device of its own.
+The springs and the blending are done by the compositor on the graphics card either way. The device can be lost at any time, so everything on it can be rebuilt.
 
 Icons are taken straight from the files they are in. The usual way, `IShellItemImageFactory`, leaves every icon it has touched in a list of the shell's, at
 256×256 and for as long as the process lives, which made 48 MB for some 230 apps.
 A program with no icon in its file is asked for the one its window shows.
+
+## What moves behind the glass
+
+Off unless wanted (`look.live`). Other windows lie behind the bar and the open panel, so what is there changes all the time. `live.rs`
+takes the windows there one by one with Windows.Graphics.Capture, as textures. `compose::lens` blurs and bends them in shaders (the same
+formulas as `optics.rs`, which a test compares). Of our own part the blur costs the most, not the bending: so each step of the blur starts
+from the one before, the widest ones are worked out at an eighth of the size, and the flat middle of the glass, where nothing bends, has a
+shader of its own that reads the picture once. The picture goes on a little beyond the outline (`Pane::over`), for the compositor cuts it out: a
+soft edge of its own would let the layers under it shine through as a thin line. Glass that is raised or grows is reported at every step and once
+more where it stays; further than 10 units from there it does without moving pictures, for those are always a moment behind. The still
+picture under them is not kept up to date, so it is made anew the moment they go, and the result goes to the compositor as a swap chain, one for the bar and one for the
+panel once that has arrived. Now and then a small picture of it comes back to memory, without anybody waiting, to choose between
+light and dark glass by. A window that does not change sends no pictures, so glass over a window at rest costs nothing. Taking windows and
+not the screen keeps our own glass out of the picture. The icons of the desktop are in no window; `learned` keeps what looks have
+shown of them.
+
+**It must never be felt anywhere else.** The card also draws the desktop, the pointer and whatever the user is doing. So `pace.rs` allows one
+picture on its way at most, a rest after each many times as long as the card took for it, longer still if it was very late, and the lowest
+priority. A card that was resting needs a moment for its first picture; that alone does not make the next ones rarer. There are at most
+as many pictures as the window sends, up to 60 a second (a fixed 30 fell out of time with films), only for changes near the glass, and only the places with glass are handed to the window manager anew. Devices are made on the card that drives the screen (`device_for`), for a computer may have two. When the
+driver has to be started again, whoever's fault that was, everything that keeps drawing is switched off in the settings
+(`App::card_lost`). `glass.log` says how it goes, without a word about the windows.
+
+Where taking windows is off or fails, the glass goes on with a look now and then (`jobs::behind`). For a look the whole
+desktop is put together anew, twice, so there are long pauses between looks, twelve times as long as the last one took and a second at least.
+
+A window that cannot be taken, or that never sends a picture, is left alone for five seconds; until then the part of the glass in front of
+it looks now and then like without `look.live`. The round corners of windows are clear in their pictures, so windows are laid over each
+other in a shader (`Lens::lay`) and not copied.
+
+The still edge (`Glass::bend`) is a nine-grid: while a pill grows into a panel its edge keeps its width. Stretched with the glass it
+would cover two thirds of it at first.
+
+The compositor softens the outline of every picture in the glass on its own, and where a pixel is half covered each lets half of the
+one below through. So only one picture may reach the outline: the edge, or the moving pictures, under which the edge is put out of sight.
+What lies below ends 1.5 pixels earlier (`Glass::inner`). Otherwise round corners get a row of pixels in the colours of an earlier moment.
+
+## What it costs
+
+`diag.rs` reads the counters the Task Manager reads: each card, processor and memory, for Smooth Glass, for the window manager and for all
+others together, never by name. With *Diagnostics* on (`general.diagnose`) `diagnostics.log` gets them every ten seconds, with the time the
+card took for each part of the glass (`Pace::mark`). `--measure name seconds [panel]` moves a window of its own about, always in
+the same way, and adds one reading to `measure.log`, whatever copy is running: so two versions can be compared. Give the measuring copy
+another file name, for Windows keeps processor and memory by the name of the program.
+
+## Glass around other windows
+
+`frame.rs` lays a window of our own around the one in use (`look.frame`, off unless wanted). Clicks go through it and the other program is
+never touched. It has a thread of its own that sleeps until Windows reports that the window moved, and draws with the same `compose::lens`.
+What the other window covers cannot be seen, so the surroundings are mirrored there. While the window is dragged, one picture of the
+screen and one of each window below serve for all of the way; with another window behind, it looks again after 2, 4, 8 and at most 16 s,
+and over the bare desktop never. When several pictures in a row come late it hides until the window is let go. Switched on from our own
+settings it goes around the uppermost window of another program. `frame.log` says after each move how many steps, pictures and windows
+there were, and nothing about which.
 
 ## The loop
 
@@ -161,13 +267,15 @@ goes, and a screenshot that nobody took flies back into the pill.
 2. The guard process waits for the main one to end, for whatever reason, and puts it back. It is started by an intermediate process that ends at once,
    so it does not belong to the process tree of the main one and “End process tree” does not reach it.
    If Explorer is down at that moment, the guard keeps trying for ten minutes.
-3. If both die, the next start (or `smooth --restore`) finds the file.
+3. If both die, the next start (or `smooth-glass --restore`) finds the file.
 4. If Explorer restarts, it broadcasts `TaskbarCreated`. The new taskbar is hidden again.
 
 Whoever asks Explorer for something waits for its answer. That is what the thread `taskbar` is for: the interface only ever leaves a
 request there and goes on, even if Explorer never answers. On the way out it waits two seconds, and leaves the rest to the guard.
 
-The bar reserves its strip as an ordinary app bar, so maximised windows end above it. A bar that hides by itself reserves nothing.
+The bar floats above the windows. With *Keep space for the bar* it reserves its strip as an ordinary app bar instead, so maximised
+windows end above it. A bar that hides by itself reserves nothing. The button in the left corner puts the bar of that screen away until
+it is pressed again (`Side::Corner`); the edge of the screen does not bring it back, because then it would be in the way again.
 When our tray host forwards an app bar message to Explorer, it re-allocates the shared `APPBARDATA` block for Explorer's process and
 copies Explorer's updated rectangle back, so in-process, elevated, and third-party app bars work without spawning helper processes.
 
@@ -186,7 +294,7 @@ reaches it), whether the pointer called it back, whether something of it is open
   unseen while the mouse turns the view.
 - The space between an island and the edge belongs to the island. The pointer that called the bar is right there, so it already points at something,
   and the edge is easy to hit.
-- To notice windows that come close, Smooth listens to the end of every move, and to changes of place only from the thread of the window in
+- To notice windows that come close, Smooth Glass listens to the end of every move, and to changes of place only from the thread of the window in
   front: listened to globally, they are reported for everything that moves, the pointer included. A look every two seconds catches the rest.
 
 ## Moving windows
@@ -203,8 +311,8 @@ The live picture is moved, not registered again, or it would blink with every st
 
 ## Notification-area icons
 
-Programs send their icons to the window of class `Shell_TrayWnd`. Smooth has one of the same name in front of Explorer's, reads each request, and
-passes it on unchanged, so Explorer stays up to date and takes over without a gap when Smooth ends. The layout of those requests is
+Programs send their icons to the window of class `Shell_TrayWnd`. Smooth Glass has one of the same name in front of Explorer's, reads each request, and
+passes it on unchanged, so Explorer stays up to date and takes over without a gap when Smooth Glass ends. The layout of those requests is
 not documented by Microsoft; the notes of the [ManagedShell](https://github.com/cairoshell/ManagedShell) project (Apache-2.0) were the source.
 The parser accepts any bytes without panicking.
 
@@ -223,7 +331,7 @@ understand is the same as none.
 Windows gives other programs the words of a notification but not its picture. That is in the original text, which Windows keeps in
 `wpndatabase.db`; it is opened read-only, with the SQLite that comes with Windows, and only when there is a new notification. That there is one shows in the size and
 the time of that file and its write-ahead log: asking Windows for the list takes several calls into another process for every notification in it, which with
-50 of them was all the work an idle Smooth did (`core/looks.rs`). If reading ever stops working, the icon of the app
+50 of them was all the work an idle Smooth Glass did (`core/looks.rs`). If reading ever stops working, the icon of the app
 is shown instead.
 
 The same text can say where a click leads. An address that anybody can open is opened; what only the sender understands is not guessed at, and the app
@@ -235,36 +343,36 @@ Windows has a list of apps and a list of uninstallers, and nothing that ties one
 version, the program the entry shows as its icon, and the folder. A folder that holds several entries proves nothing, and two entries that fit equally
 well are none. Then, and for everything without an entry, the menu leads to *Installed apps* in the settings of Windows.
 
-Packages are removed by Windows directly, games by Steam, and the rest by their own uninstaller. Quite a few of those ask nothing, so Smooth does, and
+Packages are removed by Windows directly, games by Steam, and the rest by their own uninstaller. Quite a few of those ask nothing, so Smooth Glass does, and
 names what the entry says: “Git”, not the “Git Bash” that was clicked. As uninstallers copy themselves elsewhere and end at once, the end of the
 process means nothing. An app counts as gone when its entry is, and only then do its pins go.
 
 ## Updating
 
-`shell/update.rs` does it, `core/release.rs` reads what GitHub says. Smooth looks for a new version 40 seconds after it starts and every six hours, and tells about each
+`shell/update.rs` does it, `core/release.rs` reads what GitHub says. Smooth Glass looks for a new version 40 seconds after it starts and every six hours, and tells about each
 version once. It never installs anything by itself.
 
-A release counts if it is neither a draft nor a preview, its number is higher, and it has a file `smooth.exe` in this repository with a
+A release counts if it is neither a draft nor a preview, its number is higher, and it has a file `smooth-glass.exe` in this repository with a
 SHA-256 sum. The sum is the one GitHub works out for every uploaded file, and nothing is run before it matches. It guards against a broken download, not
 against somebody who can publish releases here; that would take a signature.
 
 A running program cannot be overwritten, but it can be renamed. So:
 
-1. The download goes next to the program as `smooth.new.exe`, and has to answer `--version` with `Smooth x.y.z`, the version it was announced as.
+1. The download goes next to the program as `smooth-glass.new.exe`, and has to answer `--version` with `Smooth Glass x.y.z`, the version it was announced as.
    A file for another processor, or one that a virus scanner took away, fails here, while nothing has changed yet.
-2. The program is renamed to `smooth.old.exe`, the new one to `smooth.exe`.
-3. `smooth.old.exe --handover` waits for the running copy to end, starts the new one and watches it for 20 seconds. If it ends badly or has no
+2. The program is renamed to `smooth-glass.old.exe`, the new one to `smooth-glass.exe`.
+3. `smooth-glass.old.exe --handover` waits for the running copy to end, starts the new one and watches it for 20 seconds. If it ends badly or has no
    windows by then, the names are changed back, the old version starts, and says what happened.
-4. The new copy deletes `smooth.old.exe` once that is over.
+4. The new copy deletes `smooth-glass.old.exe` once that is over.
 
 So two things have to stay as they are, because older versions rely on them: the name of the file in a release, and the answer to `--version`.
 
-GitHub answers “not found” for a repository that is not public. In that case Smooth asks `gh`, GitHub's own command line tool, if it is installed;
-it signs in by itself, and Smooth never sees a token.
+GitHub answers “not found” for a repository that is not public. In that case Smooth Glass asks `gh`, GitHub's own command line tool, if it is installed;
+it signs in by itself, and Smooth Glass never sees a token.
 
 ## Files
 
-In `%LOCALAPPDATA%\Smooth` (or the folder in `SMOOTH_HOME`):
+In `%LOCALAPPDATA%\Smooth Glass` (or the folder in `SMOOTH_GLASS_HOME`):
 
 | | |
 |---|---|
@@ -281,13 +389,13 @@ Every file is written next to the old one and then swapped in, so a power cut le
 
 ## Trying things
 
-- `smooth --try` starts beside the taskbar and takes no keys.
-- `smooth --render <view> out.png [light] [pl|ru] [scale=1.5] [wall=picture.jpg]` paints one view with made-up data and no window: `bar`, `home`,
+- `smooth-glass --try` starts beside the taskbar and takes no keys.
+- `smooth-glass --render <view> out.png [light] [pl|ru] [scale=1.5] [wall=picture.jpg]` paints one view with made-up data and no window: `bar`, `home`,
   `month`, `notes`, `start`, `search`, `clips`, `clips-pictures`, `shot`, `quick`, `wifi`, `sound`, `weather`, `switcher`, `settings-look`, `widget-ai`, `pill-timer`, `update`, `updating`…
-- `smooth --render layers <folder> <view>…` takes views apart: the content without the glass, icons on their own, and `layers.json` with where it all goes.
-  Views can have a value there, such as `pill-volume:0.4` or `search:timer 10`. Pictures and the film are put together from these.
-- `SMOOTH_HOME` is the data folder. Two copies with different folders can run at once.
-- `SMOOTH_SCREEN=1` uses that monitor only, counted from 0; `1,2` uses both. `SMOOTH_TEST=1` is for automatic checks: the program takes neither the focus nor the clipboard.
+- `smooth-glass --render layers <folder> <view>…` takes views apart: the content without the glass, icons on their own, and `layers.json` with where it all goes.
+  Views can have a value there, such as `pill-volume:0.4` or `search:timer 10`.
+- `SMOOTH_GLASS_HOME` is the data folder. Two copies with different folders can run at once.
+- `SMOOTH_GLASS_SCREEN=1` uses that monitor only, counted from 0; `1,2` uses both. `SMOOTH_GLASS_TEST=1` is for automatic checks: the program takes neither the focus nor the clipboard.
 - `cargo run -p smooth-platform --example probe -- <part>` prints what the platform layer sees.
 
 ## Left out on purpose
