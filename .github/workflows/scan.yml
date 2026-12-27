@@ -1,22 +1,19 @@
 name: scan
 on: { push: { branches: [pictures], paths: ['.github/**'] } }
-permissions: { contents: read }
+permissions: { contents: read, actions: read }
 jobs:
   scan:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - run: rustup update stable --no-self-update && rustup default stable && rustup target add x86_64-pc-windows-gnu
-      - run: cargo build --release --locked -p smooth-shell
-      - run: cargo build --release --locked -p smooth-shell --target x86_64-pc-windows-gnu
-        continue-on-error: true
-      - name: Get the published one
+      - name: Get the one that ci built from main
         shell: bash
+        env: { GH_TOKEN: "${{ github.token }}" }
         run: |
-          mkdir out
-          curl -sSfL -o out/published-0.1.0.exe https://github.com/smooth-glass/smooth-glass/releases/download/v0.1.0/smooth-glass.exe
-          cp target/release/smooth-glass.exe out/new-msvc.exe
-          cp target/x86_64-pc-windows-gnu/release/smooth-glass.exe out/new-gnu.exe || true
+          mkdir out got
+          gh run download 52138161556 -D got
+          find got -type f
+          cp "$(find got -name smooth-glass.exe | head -1)" out/ci-main.exe
           sha256sum out/*
       - name: Defender
         shell: pwsh
