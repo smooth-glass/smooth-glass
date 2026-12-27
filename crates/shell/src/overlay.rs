@@ -20,6 +20,7 @@ use smooth_platform::image::Pixels;
 use smooth_platform::taskbar::Strip;
 use smooth_platform::util::Monitor;
 use smooth_platform::wins::Landing;
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
@@ -194,8 +195,13 @@ pub struct Overlay {
     fluid: Vec<(Slot, Fluid)>,
     /// The last that it saw behind the whole of each piece, where the glass was, and the number of that.
     glimpses: Vec<(Slot, u64, Scenery)>,
-    /// The desktop with its icons, as far as it has been seen, and the picture it was made from.
+    /// The picture of the desktop, and the same with its icons, as far as they have been seen.
     desk: Option<(Arc<Pixels>, Arc<Pixels>)>,
+    /// When to look at the desktop next, what was seen of it before glass came to lie there, and whether that is being worked on.
+    learn_at: Option<Instant>,
+    bare: Vec<jobs::Bare>,
+    learning: bool,
+    pub learn: Option<jobs::Learn>,
     /// Where to look next, and for which of the two an answer is still to come. Never both at once: the end of one look would
     /// bring our windows back into the picture of the other.
     pub look: Option<Look>,
@@ -296,6 +302,10 @@ impl Overlay {
             fluid: vec![],
             glimpses: vec![],
             desk: None,
+            learn_at: None,
+            bare: vec![],
+            learning: false,
+            learn: None,
             look: None,
             looking: None,
             took: Duration::ZERO,
@@ -379,6 +389,13 @@ impl Overlay {
         let all = rect(0.0, 0.0, self.m.w as f32, self.m.h as f32);
         // Blurring takes a while, so what is right already stays.
         let right = |v: &Rc<View>| v.scenery.blur == lens.blur && !v.soft.iter().any(|l| l.stale());
+        if self.desk.as_ref().zip(sharp).is_none_or(|(d, p)| !Arc::ptr_eq(&d.0, p)) {
+            self.desk = sharp.map(|p| (p.clone(), p.clone()));
+            // Windows takes a moment to go over to another picture.
+            (self.bare, self.learn_at) = (vec![], Some(Instant::now() + Duration::from_secs(3)));
+        }
+        let known = self.desk.as_ref().map(|d| d.1.clone()).filter(|_| backdrop == Backdrop::Frost);
+        let sharp = known.as_ref().or(sharp);
         let was = self.scenery.take();
         self.scenery = sharp.filter(|_| !solid).and_then(|p| match was {
             Some(v) if right(&v) && Arc::ptr_eq(&v.scenery.px, p) => Some(v),
@@ -661,6 +678,13 @@ impl Overlay {
                 (None, None) => {}
             }
         }
+        let bare = shoot.bare.take();
+        if !bare.is_empty() {
+            self.bare.extend(bare);
+            // Panels that were gone before they came to rest leave theirs behind.
+            self.bare.drain(..self.bare.len().saturating_sub(4));
+            self.learn_at = Some(Instant::now());
+        }
         self.haul(st, motion, shown.cargo.as_ref(), dirty)?;
         if self.cargo.is_none() {
             self.pictures(motion);
@@ -680,6 +704,7 @@ impl Overlay {
         let near = |all: &[Rect]| all.iter().filter(|w| ours.iter().flatten().any(|o| meet(**w, *o))).copied().collect::<Vec<_>>();
         let other = near(&windows) != near(&self.windows);
         self.windows = windows;
+        self.learn_at = Some(Instant::now() + Duration::from_secs(1));
         if other {
             for s in self.bar.iter_mut().map(|b| &mut b.1).chain([&mut self.pop, &mut self.sheet, &mut self.menu].into_iter().flatten()) {
                 s.curve.past = s.curve.shot.as_ref().map(|v| v.id);
@@ -843,10 +868,6 @@ impl Overlay {
         if let Some(t) = self.gaze(part).when {
             self.took = t.elapsed();
         }
-        // Not from what was only seen beside the glass.
-        if let (Seen::New(s), false) = (&seen, self.frost()) {
-            self.learn(s);
-        }
         let g = self.gaze(part);
         g.pause = match seen {
             Seen::New(s) => {
@@ -857,19 +878,57 @@ impl Overlay {
             _ => (g.pause * 2).max(SOON),
         };
     }
-    /// Remember how the desktop looks where no window is: the icons are not in the picture it is made from.
-    fn learn(&mut self, s: &Scenery) {
-        let Some(wall) = self.scenery.as_ref().map(|v| v.scenery.px.clone()) else { return };
-        if self.desk.as_ref().is_none_or(|d| !Arc::ptr_eq(&d.0, &wall)) {
-            self.desk = Some((wall.clone(), wall));
-        }
-        // With their shadows.
-        let more = -24.0 * self.scale;
-        let windows: Vec<Rect> = self.windows.iter().map(|w| w.inset(more, more)).collect();
-        if let Some((_, desk)) = &mut self.desk {
-            if let Some(new) = learned(desk, (self.m.w as f32, self.m.h as f32), &s.px, s.at, &windows) {
-                *desk = Arc::new(new);
+    /// See to it that the icons of the desktop are known, too: they are not in the picture it is made from, and an edge that is in
+    /// front of the desktop would lose them as soon as the glass is carried away from where it opened. For that one look at the
+    /// screen will do, once a panel has come to rest, with a hole where any glass or window is. What was seen before the glass came
+    /// fills in the rest. Returns when to look.
+    fn study(&mut self, now: Instant) -> Option<Instant> {
+        let (wall, desk) = self.desk.clone().filter(|_| !self.learning && self.frost())?;
+        let glass = || self.bar.iter().map(|b| &b.1).chain([&self.pop, &self.sheet, &self.menu, &self.tip].into_iter().flatten());
+        let still = !self.held_sheet && self.cargo.is_none() && self.leaving.is_empty() && glass().all(|s| s.glass.left(now).is_zero() && !s.glass.rising(now));
+        let own = if still {
+            self.panel()?;
+            let due = self.learn_at?;
+            if due > now {
+                return Some(due);
             }
+            self.learn_at = None;
+            Some((self.places(now), 24.0 * self.scale))
+        } else if self.bare.is_empty() || !self.held_sheet {
+            return self.learn_at.map(|t| t.max(now + SOON));
+        } else {
+            // It is being carried off already.
+            None
+        };
+        self.learning = true;
+        let size = (self.m.w as f32, self.m.h as f32);
+        self.learn = Some(jobs::Learn { monitor: self.m.id, origin: (self.m.x, self.m.y), size, wall, desk, bare: self.bare.clone(), own, lens: self.eye });
+        None
+    }
+    /// Where our glass is, with its shadow.
+    fn places(&self, now: Instant) -> Vec<Rect> {
+        let more = -40.0 * self.scale;
+        let all = self.bar.iter().map(|b| &b.1).chain([&self.pop, &self.sheet, &self.menu, &self.tip, &self.cargo].into_iter().flatten()).chain(self.leaving.iter().map(|l| &l.0));
+        all.map(|s| around(px(s.rect, self.scale), s.glass.shape(now).rect.offset(0.0, s.glass.rise(now))).inset(more, more)).collect()
+    }
+    pub fn learned(&mut self, new: jobs::Learned) {
+        self.learning = false;
+        if self.desk.as_ref().is_none_or(|d| !Arc::ptr_eq(&d.0, &new.wall)) {
+            // There is another desktop picture by now.
+            return;
+        }
+        // Glass that has set off meanwhile may be in the picture.
+        let near = |own: &Vec<Rect>| self.places(Instant::now()).iter().all(|p| own.iter().any(|o| holds(o.inset(-1.0, -1.0), p.inset(20.0 * self.scale, 20.0 * self.scale))));
+        if new.own.as_ref().is_some_and(|o| !near(o)) {
+            self.learn_at = Some(Instant::now() + SOON);
+            return;
+        }
+        self.bare.drain(..new.bare.min(self.bare.len()));
+        let Some(s) = new.desk else { return };
+        let px = s.px.clone();
+        if let (true, Ok(v)) = (self.frost(), scene(&self.gfx, s)) {
+            self.scenery = Some(v);
+            self.desk = Some((new.wall, px));
         }
     }
     /// Ready to take pictures of the screen as it would be without our glass. `side`: which part of the bar is on it.
@@ -886,7 +945,16 @@ impl Overlay {
         let mut own: Vec<_> = own.collect();
         // What only the desktop picture is known for comes first, so that the others can improve on it.
         own.sort_by_key(|o| o.1.is_some());
-        Shoot { m: (self.m.x, self.m.y, self.m.w, self.m.h), k: self.scale, wall: self.scenery.as_ref().map(|s| s.scenery.clone()), still: self.still, lens: self.eye, own }
+        Shoot {
+            m: (self.m.x, self.m.y, self.m.w, self.m.h),
+            k: self.scale,
+            wall: self.scenery.as_ref().map(|s| s.scenery.clone()),
+            still: self.still,
+            lens: self.eye,
+            own,
+            frost: self.frost(),
+            bare: RefCell::default(),
+        }
     }
     /// The bar is about to come back: see now what it will be in front of, before it is there.
     fn foresee(&mut self, st: &State, motion: Motion, was: Side) {
@@ -911,6 +979,8 @@ impl Overlay {
     /// Take hold of the settings, or let go of them.
     pub fn grip(&mut self, on: bool) {
         self.held_sheet = on;
+        // Where it was there is something to be seen again.
+        self.learn_at = self.learn_at.or(Some(Instant::now() + SOON));
         if on {
             // Something may have changed behind them since the last look.
             self.fresh = false;
@@ -930,6 +1000,9 @@ impl Overlay {
         const FRAME: Duration = Duration::from_millis(16);
         self.scenery.as_ref()?;
         let mut next = if self.frost() { self.look_beside(now) } else { self.look_behind(now) };
+        if let Some(t) = self.study(now) {
+            next = Some(next.map_or(t, |n| n.min(t)));
+        }
         self.tuning = self.tuning.filter(|t| *t > now);
         let tuning = self.tuning.is_some();
         if let Some(t) = self.tuning {
@@ -1773,29 +1846,6 @@ fn number() -> u64 {
     static NUMBER: AtomicU64 = AtomicU64::new(0);
     NUMBER.fetch_add(1, Relaxed) + 1
 }
-/// The desktop with what a look at `at` shows of it, outside of the windows. `None` if that is nothing new. `screen`: the size of
-/// all that `desk` shows.
-fn learned(desk: &Pixels, screen: (f32, f32), seen: &Pixels, at: Rect, windows: &[Rect]) -> Option<Pixels> {
-    let (kx, ky) = (screen.0 / desk.w as f32, screen.1 / desk.h as f32);
-    let (sx, sy) = (seen.w as f32 / at.w, seen.h as f32 / at.h);
-    let to = |v: f32, max: u32| v.clamp(0.0, max as f32) as u32;
-    let mut new: Option<Pixels> = None;
-    for y in to((at.y / ky).ceil(), desk.h)..to((at.bottom() / ky).floor(), desk.h) {
-        for x in to((at.x / kx).ceil(), desk.w)..to((at.right() / kx).floor(), desk.w) {
-            let (px, py) = ((x as f32 + 0.5) * kx, (y as f32 + 0.5) * ky);
-            if windows.iter().any(|w| w.contains(px, py)) {
-                continue;
-            }
-            let (u, v) = ((((px - at.x) * sx) as u32).min(seen.w - 1), (((py - at.y) * sy) as u32).min(seen.h - 1));
-            let (from, to) = (((v * seen.w + u) * 4) as usize, ((y * desk.w + x) * 4) as usize);
-            let c = &seen.bgra[from..from + 4];
-            if (0..3).any(|i| new.as_ref().unwrap_or(desk).bgra[to + i].abs_diff(c[i]) > 6) {
-                new.get_or_insert_with(|| desk.clone()).bgra[to..to + 4].copy_from_slice(c);
-            }
-        }
-    }
-    new
-}
 /// What the last look at a part of the screen has shown, when it was, and how long to wait before the next one.
 #[derive(Default)]
 struct Gaze {
@@ -1862,6 +1912,9 @@ struct Shoot {
     lens: jobs::Lens,
     /// Our own glass, which is not going to be behind itself, and what is known to be behind it.
     own: Vec<(Rect, Option<Scenery>)>,
+    /// The pictures it has taken and where they show anything but the desktop, if anybody wants to know.
+    frost: bool,
+    bare: RefCell<Vec<jobs::Bare>>,
 }
 impl Shoot {
     /// `None` where only the desktop picture is wanted. The picture never leaves the memory of the program, and goes
@@ -1877,7 +1930,13 @@ impl Shoot {
         let more = (if over_glass { 0.0 } else { 40.0 } * self.k).round();
         let (x, y) = ((r.x - more).max(0.0).floor(), (r.y - more).max(0.0).floor());
         let (w, h) = ((r.right() + more).min(mw as f32).ceil() - x, (r.bottom() + more).min(mh as f32).ceil() - y);
-        self.take(rect(x, y, w, h), !over_glass, 2)
+        let s = self.take(rect(x, y, w, h), !over_glass, 2)?;
+        if self.frost && !over_glass {
+            let windows = live::windows().into_iter().map(|t| t.at.offset(-self.m.0 as f32, -self.m.1 as f32).inset(-24.0 * self.k, -24.0 * self.k));
+            let holes = self.own.iter().map(|o| o.0.inset(-40.0 * self.k, -40.0 * self.k)).chain(windows).collect();
+            self.bare.borrow_mut().push(jobs::Bare { px: s.px.clone(), at: s.at, holes });
+        }
+        Some(s)
     }
     /// A part of the screen, one point of it for so many, and past our own glass if need be.
     fn take(&self, at: Rect, past: bool, less: u32) -> Option<Scenery> {
@@ -1948,18 +2007,6 @@ fn plan_thumbs(list: &[(isize, Rect)], shown: bool, pending_at: Option<Instant>,
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn icons_are_learned_where_no_window_is() {
-        let plain = |w: u32, h: u32, v: u8| Pixels { w, h, bgra: [v; 4].repeat((w * h) as usize) };
-        // Half the size of the screen, and a look at a part of it, with a window over its right side.
-        let desk = plain(100, 50, 40);
-        let at = rect(40.0, 20.0, 80.0, 40.0);
-        let window = rect(80.0, 0.0, 120.0, 100.0);
-        let new = learned(&desk, (200.0, 100.0), &plain(40, 20, 200), at, &[window]).unwrap();
-        let v = |x: u32, y: u32| new.bgra[((y * 100 + x) * 4) as usize];
-        assert_eq!((v(20, 10), v(39, 29), v(41, 15), v(19, 15), v(30, 9)), (200, 200, 40, 40, 40));
-        assert!(learned(&new, (200.0, 100.0), &plain(40, 20, 200), at, &[window]).is_none(), "nothing new");
-    }
     #[test]
     fn refreshes_do_not_starve_pending_window_previews() {
         let t0 = Instant::now();

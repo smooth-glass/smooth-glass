@@ -3,6 +3,13 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth Glass: what they will notice, in plain words.
 
+## 0.2.1
+
+### Fixed
+
+- Carry Settings over the desktop, and the edge of the glass goes on bending the icons behind it. A little way from where they had opened
+  it lost them and showed only the wallpaper. The same went for other panels once a window had moved.
+
 ## 0.2.0
 
 The glass has a new base. What is behind it is now blurred by Windows itself, live, as in Smooth, and only the edge is ours.
