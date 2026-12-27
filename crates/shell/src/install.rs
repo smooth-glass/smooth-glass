@@ -154,6 +154,11 @@ pub fn uninstall() -> Done {
     Ok(())
 }
 
+pub fn tell(text: &str) {
+    unsafe {
+        MessageBoxW(None, &HSTRING::from(text), w!("Smooth Glass"), MB_OK | MB_ICONINFORMATION);
+    }
+}
 pub fn failed(e: &Error) {
     if std::env::var_os("SMOOTH_GLASS_TEST").is_some() {
         return eprintln!("{e}");

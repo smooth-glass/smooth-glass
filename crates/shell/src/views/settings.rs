@@ -238,18 +238,29 @@ fn rows(l: &mut List, p: Page) {
                 picks!(cfg.look.glass, look.glass; tr("Live") => Glass::Live, tr("Wallpaper") => Glass::Wallpaper, tr("Solid") => Glass::Solid),
             );
             l.toggle(tr("Adapt to what is behind"), tr("Glass and text turn light or dark, whichever is easier to read"), cfg.look.adapt, |c| c.look.adapt ^= true);
-            if let Some(q) = l.row(tr("Blur"), tr("How soft everything behind the glass looks"), 230.0) {
-                let r = rect(q.right() - 220.0, q.cy() - 15.0, 220.0, 30.0);
-                l.ui.slider(r, cfg.look.blur, None, tr("Blur"), Slide::Blur);
-            }
             if let Some(q) = l.row(tr("Tint"), tr("How strongly the glass is coloured"), 230.0) {
                 let r = rect(q.right() - 220.0, q.cy() - 15.0, 220.0, 30.0);
                 l.ui.slider(r, cfg.look.shade, None, tr("Tint"), Slide::Tint);
             }
-            l.toggle(tr("Moving background"), tr("A trial: windows behind the glass move as they do. Uses the graphics card"), cfg.look.live, |c| c.look.live ^= true);
+            if cfg.look.glass == Glass::Live {
+                l.toggle(tr("Moving background"), tr("What is behind the glass moves as it does. Windows decides how soft it looks"), cfg.look.live, |c| c.look.live ^= true);
+            }
+            // Where Windows blurs there is nothing to set.
+            if !(cfg.look.live && cfg.look.glass == Glass::Live) {
+                if let Some(q) = l.row(tr("Blur"), tr("How soft everything behind the glass looks"), 230.0) {
+                    let r = rect(q.right() - 220.0, q.cy() - 15.0, 220.0, 30.0);
+                    l.ui.slider(r, cfg.look.blur, None, tr("Blur"), Slide::Blur);
+                }
+            }
             l.toggle(tr("Glass around windows"), tr("A trial: only the window in use, and not when it is maximised"), cfg.look.frame, |c| c.look.frame ^= true);
             accent(l);
             l.field(tr("Typeface"), tr("Name of an installed font; empty for the system one"), Field::Font, "Segoe UI");
+            if cfg.look.glass != Glass::Solid {
+                edge(l, Edged::Panels);
+                if cfg.look.frame {
+                    edge(l, Edged::Frame);
+                }
+            }
             l.section(tr("Motion"));
             l.pick(tr("Character"), "", picks!(cfg.look.style, look.style; tr("Springy") => MotionStyle::Springy, tr("Calm") => MotionStyle::Calm));
             l.pick(tr("Speed"), "", picks!(cfg.look.speed, look.speed; tr("Relaxed") => MotionSpeed::Relaxed, tr("Normal") => MotionSpeed::Normal, tr("Snappy") => MotionSpeed::Snappy));
@@ -514,13 +525,50 @@ fn rows(l: &mut List, p: Page) {
             ] {
                 l.button(who, what, "GitHub", Act::Url(at.into()));
             }
-            l.button(tr("Quit"), tr("The Windows taskbar comes back at once"), tr("Quit"), Act::Quit);
+            l.button(tr("Quit Smooth Glass"), tr("The Windows taskbar comes back at once"), tr("Close"), Act::Quit);
         }
     }
 }
 
 /// Limits from anywhere, in the format of `usage::own`.
 const EXAMPLE: &str = r#"{"name": "Budget", "windows": [{"label": "Tokens", "used": 40, "of": 200, "resets_at": "2027-02-01", "minutes": 43200}]}"#;
+
+/// How the edge of the glass is cut, of our own or of the frame around windows. Every slider is seen at once in that.
+fn edge(l: &mut List, g: Edged) {
+    let frame = g == Edged::Frame;
+    let edge = *l.ui.st.cfg.look.clone().edge_of(g);
+    // A frame ends at the window, and has no middle to go over into. Without what Windows blurs that is always the same.
+    let live = l.ui.st.cfg.look.live && l.ui.st.cfg.look.glass == Glass::Live;
+    let all = Rim::ALL.into_iter().filter(|r| !matches!((r, frame, live), (Rim::Blend, true, _) | (Rim::Blend | Rim::Gradual, false, false))).map(|r| {
+        let (title, sub) = match r {
+            Rim::Width if frame => (tr("Thickness"), ""),
+            Rim::Width => (tr("Width"), ""),
+            Rim::Refraction => (tr("Refraction"), tr("Snell's law: 1 is air, 1.33 water, 1.5 glass")),
+            Rim::Colours => (tr("Colour separation"), ""),
+            Rim::Softness => (tr("Softness"), tr("How blurred its outer rim is already")),
+            Rim::Gradual if frame => (tr("Gradual blur"), tr("Grows towards the window")),
+            Rim::Gradual => (tr("Gradual blur"), tr("Grows inwards until it matches the middle")),
+            Rim::Blend => (tr("Blend"), tr("How gradually the edge goes over into the middle")),
+            Rim::Light => (tr("Shine"), ""),
+        };
+        (r, title, sub)
+    });
+    let all: Vec<_> = all.collect();
+    let head = if frame { tr("Frame of the windows") } else { tr("Edge of the glass") };
+    l.section(head);
+    for (r, title, sub) in &all {
+        if let Some(q) = l.row(title, sub, 260.0) {
+            l.ui.slider(rect(q.right() - 250.0, q.cy() - 14.0, 190.0, 28.0), edge.at(*r), None, title, Slide::Rim(g, *r));
+            let color = l.ui.c.text;
+            l.ui.right(&edge.shown(*r), rect(q.right() - 58.0, q.y, 58.0, q.h), 12.5, 400, color);
+        }
+    }
+    let values: Vec<_> = all.iter().map(|(r, title, _)| format!("{title}: {}", edge.shown(*r))).collect();
+    let copy = Act::Copy(format!("Smooth Glass {}\n{head}\n{}", env!("CARGO_PKG_VERSION"), values.join("\n")));
+    let (values, back) = if frame { (tr("Values of the frame"), tr("Back to the usual frame")) } else { (tr("Values of the edge"), tr("Back to the usual edge")) };
+    l.button(values, "", tr("Copy"), copy);
+    l.button(back, "", tr("Reset"), Act::Set(Rc::new(move |c| *c.look.edge_of(g) = if frame { GlassEdge::frame() } else { GlassEdge::default() })));
+}
 
 fn accent(l: &mut List) {
     let st = l.ui.st;

@@ -98,7 +98,7 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
                 i(g::SPEED, tr("Task Manager"), Act::Url("taskmgr.exe".into())),
                 i(g::RESTART, tr("Restart Explorer"), Act::RestartExplorer),
                 None,
-                i(g::CLOSE, tr("Quit"), Act::Quit),
+                i(g::CLOSE, tr("Quit Smooth Glass"), Act::Quit),
             ]);
             v
         }

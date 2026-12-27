@@ -1,4 +1,5 @@
 //! Colours: the accent taken from the wallpaper and the palettes built from it.
+use crate::optics::Cut;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -153,6 +154,8 @@ pub struct Palette {
     pub bad: Color,
     /// The soft shade around letters, in the colour of the place. Its alpha says how strong it is, 0 for none.
     pub halo: Color,
+    /// How its edge is cut.
+    pub cut: Cut,
 }
 
 /// The rounded inner edge of the glass, from the rim inwards: distance from the outside, width,
@@ -272,6 +275,7 @@ impl Palette {
                 warn: rgb(0xfbbf24),
                 bad: rgb(0xf87171),
                 halo: NONE,
+                cut: Cut::USUAL,
             }
         } else {
             let base = Color::from_hsl(h, 0.30, 0.97);
@@ -301,6 +305,7 @@ impl Palette {
                 warn: rgb(0xb45309),
                 bad: rgb(0xdc2626),
                 halo: NONE,
+                cut: Cut::USUAL,
             }
         }
     }

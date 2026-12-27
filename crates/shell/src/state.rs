@@ -126,6 +126,7 @@ pub enum Slide {
     Seek,
     Blur,
     Tint,
+    Rim(smooth_core::config::Edged, smooth_core::config::Rim),
     IconSize,
 }
 
@@ -452,7 +453,7 @@ impl State {
         let accent = smooth_core::color::rgb(0x7aa2f7);
         let now = os::util::local_now();
         State {
-            pal: Palette::new(true, accent, cfg.look.shade),
+            pal: Palette { cut: cfg.look.edge.cut(), ..Palette::new(true, accent, cfg.look.shade) },
             tone: accent,
             cfg,
             look,

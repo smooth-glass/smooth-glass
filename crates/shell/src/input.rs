@@ -596,7 +596,12 @@ impl App {
             return self.slide_to(s, v);
         }
         self.slid = Some((s.clone(), v));
-        let pause = Duration::from_millis(if *s == Slide::IconSize { 90 } else { 33 });
+        let pause = Duration::from_millis(match s {
+            Slide::IconSize => 90,
+            // With its number beside it, and that has to be painted.
+            Slide::Rim(..) => 50,
+            _ => 33,
+        });
         match self.slid_at.map(|t| t + pause).filter(|t| *t > Instant::now()) {
             Some(t) => self.at(Tick::Slide, t),
             None => self.slid_to(),
@@ -644,6 +649,7 @@ impl App {
             }
             Slide::Tint => self.set(|c| c.look.shade = v),
             Slide::Blur => self.set(|c| c.look.blur = v),
+            Slide::Rim(g, r) => self.set(|c| c.look.edge_of(*g).put(*r, v)),
             Slide::IconSize => self.set(|c| c.bar.icon_size = (Bar::ICON_SIZE_MIN + (Bar::ICON_SIZE_MAX - Bar::ICON_SIZE_MIN) * v).round()),
         }
     }

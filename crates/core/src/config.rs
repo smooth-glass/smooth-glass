@@ -1,6 +1,8 @@
 //! Settings. One TOML file; anything missing or wrong falls back to its default.
 use crate::color::Color;
 use crate::feeds::Town;
+use crate::i18n;
+use crate::optics::Cut;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -187,11 +189,125 @@ pub struct Look {
     pub speed: MotionSpeed,
     pub marquee: bool,
     pub album_colour: bool,
-    /// The glass shows what moves behind it as it moves.
+    /// The glass shows what is behind it as it moves. Another name than in the first trials, where this meant taking pictures of
+    /// the screen all the time and was off unless asked for.
+    #[serde(rename = "moving_glass")]
     pub live: bool,
     /// Glass around the window in use. Another name than in the first trials, so that nobody has it on without having asked again.
     #[serde(rename = "window_frame")]
     pub frame: bool,
+    /// How the edge of the glass is cut.
+    #[serde(rename = "glass_edge")]
+    pub edge: GlassEdge,
+    /// The same for the frame around the window in use, which is an edge and nothing else: its width is how thick it is, and it has
+    /// no middle to go over into.
+    #[serde(rename = "frame_edge")]
+    pub frame_edge: GlassEdge,
+}
+/// Which glass a slider is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edged {
+    Panels,
+    Frame,
+}
+impl Look {
+    pub fn edge_of(&mut self, g: Edged) -> &mut GlassEdge {
+        match g {
+            Edged::Panels => &mut self.edge,
+            Edged::Frame => &mut self.frame_edge,
+        }
+    }
+}
+
+/// `optics::Cut`, as somebody sets it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GlassEdge {
+    pub width: f32,
+    pub refraction: f32,
+    pub colours: f32,
+    pub softness: f32,
+    pub gradual: f32,
+    pub blend: f32,
+    pub light: f32,
+}
+/// One of them, for its slider.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rim {
+    Width,
+    Refraction,
+    Colours,
+    Softness,
+    Gradual,
+    Blend,
+    Light,
+}
+impl Rim {
+    pub const ALL: [Rim; 7] = [Rim::Width, Rim::Refraction, Rim::Colours, Rim::Softness, Rim::Gradual, Rim::Blend, Rim::Light];
+    /// The least and the most, and in which steps.
+    fn range(self) -> (f32, f32, f32) {
+        match self {
+            Rim::Width => (6.0, 40.0, 1.0),
+            Rim::Refraction => (1.0, 2.2, 0.01),
+            Rim::Colours | Rim::Light => (0.0, 2.0, 0.05),
+            Rim::Softness | Rim::Gradual => (0.0, 1.0, 0.01),
+            Rim::Blend => (0.1, 1.0, 0.01),
+        }
+    }
+}
+impl Default for GlassEdge {
+    fn default() -> Self {
+        let c = Cut::USUAL;
+        Self { width: c.wide, refraction: c.index, colours: c.parts, softness: c.soft, gradual: c.gradual, blend: c.joins, light: c.shine }
+    }
+}
+impl GlassEdge {
+    /// Around a window, unless somebody sets it otherwise.
+    pub fn frame() -> Self {
+        Self { width: 15.0, gradual: 0.0, ..Self::default() }
+    }
+    pub fn cut(&self) -> Cut {
+        Cut { wide: self.width, index: self.refraction, parts: self.colours, soft: self.softness, joins: self.blend, shine: self.light, gradual: self.gradual }
+    }
+    fn of(&mut self, r: Rim) -> &mut f32 {
+        match r {
+            Rim::Width => &mut self.width,
+            Rim::Refraction => &mut self.refraction,
+            Rim::Colours => &mut self.colours,
+            Rim::Softness => &mut self.softness,
+            Rim::Gradual => &mut self.gradual,
+            Rim::Blend => &mut self.blend,
+            Rim::Light => &mut self.light,
+        }
+    }
+    /// Where its slider stands, 0–1.
+    pub fn at(mut self, r: Rim) -> f32 {
+        let (least, most, _) = r.range();
+        (*self.of(r) - least) / (most - least)
+    }
+    pub fn put(&mut self, r: Rim, at: f32) {
+        let (least, most, step) = r.range();
+        let steps = (at.clamp(0.0, 1.0) * (most - least) / step).round();
+        // In whole hundredths, so that it is kept just as it is shown.
+        *self.of(r) = (((least + steps * step) * 100.0).round() / 100.0).clamp(least, most);
+    }
+    /// As it is written beside the slider.
+    pub fn shown(mut self, r: Rim) -> String {
+        let v = *self.of(r);
+        match r {
+            Rim::Width => format!("{v:.0}"),
+            Rim::Refraction if i18n::decimal_comma() => format!("{v:.2}").replace('.', ","),
+            Rim::Refraction => format!("{v:.2}"),
+            _ => i18n::percent((v * 100.0).round()),
+        }
+    }
+    fn repair(&mut self, mut usual: Self) {
+        for r in Rim::ALL {
+            let (least, most, _) = r.range();
+            let v = self.of(r);
+            *v = if v.is_finite() { v.clamp(least, most) } else { *usual.of(r) };
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -357,8 +473,10 @@ impl Default for Look {
             speed: MotionSpeed::Normal,
             marquee: true,
             album_colour: true,
-            live: false,
+            live: true,
             frame: false,
+            edge: GlassEdge::default(),
+            frame_edge: GlassEdge::frame(),
         }
     }
 }
@@ -486,6 +604,8 @@ impl Config {
         for (v, usual) in [(&mut self.look.blur, 0.5), (&mut self.look.shade, 0.0)] {
             *v = if v.is_finite() { v.clamp(0.0, 1.0) } else { usual };
         }
+        self.look.edge.repair(GlassEdge::default());
+        self.look.frame_edge.repair(GlassEdge::frame());
         self.bar.icon_size = if self.bar.icon_size.is_finite() { self.bar.icon_size.clamp(Bar::ICON_SIZE_MIN, Bar::ICON_SIZE_MAX).round() } else { 26.0 };
         if !matches!(self.look.accent.as_str(), "" | "windows") && Color::parse(&self.look.accent).is_none() {
             self.look.accent.clear();
@@ -510,6 +630,44 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_edge_is_set_by_sliders_and_kept_as_shown() {
+        let usual = GlassEdge::default();
+        assert_eq!(usual.cut(), Cut::USUAL);
+        for r in Rim::ALL {
+            let mut e = usual;
+            e.put(r, usual.at(r));
+            assert_eq!(e, usual, "{r:?} stays where it is when it is only touched");
+            for at in [0.0, 0.31, 1.0] {
+                e.put(r, at);
+                assert!((e.at(r) - at).abs() < 0.03, "{r:?} {at}: {}", e.at(r));
+                assert_eq!(e.shown(r), toml::from_str::<GlassEdge>(&toml::to_string(&e).unwrap()).unwrap().shown(r));
+            }
+        }
+        let mut c: Config = toml::from_str("[look.glass_edge]\nwidth = 900.0\nrefraction = nan\nsoftness = -3.0").unwrap();
+        c.repair();
+        assert_eq!(c.look.edge, GlassEdge { width: 40.0, ..usual });
+        // The frame has its own, and one from before there were any gets the usual.
+        assert_eq!(c.look.frame_edge, GlassEdge { width: 15.0, gradual: 0.0, ..usual });
+        c.look.edge_of(Edged::Frame).put(Rim::Width, 0.0);
+        c.look.frame_edge.light = f32::NAN;
+        c.repair();
+        assert_eq!((c.look.edge.width, c.look.frame_edge), (40.0, GlassEdge { width: 6.0, gradual: 0.0, ..usual }));
+        let kept: Config = toml::from_str(&toml::to_string(&c).unwrap()).unwrap();
+        assert_eq!(kept.look, c.look);
+    }
+    /// Moving glass was a trial in 0.1, off at first and with another way of doing it. Everybody gets the new one, and keeps the rest.
+    #[test]
+    fn settings_of_0_1_are_kept_and_the_glass_moves() {
+        let mut c = Config::parse("[look]\nlive = false\nwindow_frame = true\nblur = 0.12\nshade = 0.19\nspeed = \"snappy\"\n[bar]\nmagnify = false\n");
+        c.repair();
+        assert!(c.look.live && c.look.frame && !c.bar.magnify);
+        assert_eq!((c.look.blur, c.look.shade, c.look.speed), (0.12, 0.19, MotionSpeed::Snappy));
+        assert_eq!((c.look.edge, c.look.frame_edge), (GlassEdge::default(), GlassEdge::frame()));
+        // Whoever switches it off now has it off the next time.
+        c.look.live = false;
+        assert!(!Config::parse(&toml::to_string(&c).unwrap()).look.live);
+    }
     #[test]
     fn middle_click_keeps_the_old_default_and_remembers_the_choice() {
         let mut c = Config::parse("[bar]\nmagnify = false");

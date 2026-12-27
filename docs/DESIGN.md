@@ -51,15 +51,25 @@ changes, because none of them has a size of its own.
 The light comes from the upper left and leaves at the lower right (`Palette::light`). The rim takes it in full, and three fainter rings inside
 (`BEVEL`) round the edge off. Tiles, knobs and chosen items catch the same light when they are painted (`Ui::pane`).
 
-The glass shows a picture of what is behind it, not the backdrop brush of Windows. That one comes with a blur of its own that cannot be changed,
-does not reach the edge, and on some machines shows nothing at all. A `Scenery` is that picture twice: sharp at half size, and as the middle of
+In the middle the glass shows what Windows blurs behind our window with every frame it draws (`Backdrop::Frost`, `Gfx::frost`): the host
+backdrop brush, livelier and with less room for the colour of the letters (`optics::FROST`). Nobody has to take pictures for that and
+nothing of ours runs. How far it is blurred is not for us to say, so there is no slider for it then. Nobody can bend it either, and at the outline it is as
+soft as in the middle; so the edge is a layer of its own, which is what the next paragraphs and *What moves behind the glass* are about.
+If Windows will not do all of it (`Gfx::refused`), it is tried without the tone, and then the glass does without.
+
+Then, and where somebody has switched off *Moving background* or wants to see the wallpaper alone, it shows a picture of what is behind it (`Backdrop::Clear`). A
+`Scenery` is that picture twice: sharp at half size, and as the middle of
 the glass shows it, blurred as far as the user likes (`Lens`). The blurred one is a sprite that lies still on the screen while the glass moves
 over it (`Glass::lens`), so moving costs nothing.
 
 The curved edge bends what is behind it (`shapes::optics`): a superellipse profile and Snell's law, with an index of its own for blue, green and
 red, so that lines get coloured seams. It is a little soft at the rim and gets softer all the
-way in, through pictures each more blurred than the one before, so it has no seam with the middle. How much of
+way in, through pictures each more blurred than the one before, so it has no seam with the middle. Over what Windows blurs it lets through
+more and more of that the further in (`optics::ring`), and what it shows itself has the same tone. How much of
 the light the rim mirrors instead of letting it through follows Fresnel; what it mirrors is what stands beside the glass.
+Width, index, spread of the colours, softness, how it joins the middle and its shine are a `Cut`, which comes with the `Palette`. The user sets them (`config::GlassEdge`),
+and `Cut::USUAL` is what they are otherwise. The frame around windows has one of its own (`look.frame_edge`), and the beads have `Cut::PLAIN`. With `Cut::gradual` the edge gets softer sooner, until it is
+blurred just as far as Windows blurs the middle (`WINDOWS`, 30 pixels at any scale) where that begins to show through.
 
 The moving part of a slider, a switch or a choice is a `parts::Bead`. At rest it is solid; held it is a drop of clear glass that swells and
 gets longer as it moves. Its picture, with the bent bar in it (`optics::bead`), is worked out once. The compositor does the rest from
@@ -69,16 +79,32 @@ The compositor has no effect that displaces a picture and takes no shaders of ou
 the glass lies still, and one after the other at half the size while it opens or is dragged. The picture is tied to the shape of the glass, so one
 for a moment ago still fits. The first one is painted before the glass is shown.
 
-Where the picture comes from: looks that leave our windows out of a picture of the screen for a frame or two (`win::without`), one at a time. There
+Where the picture comes from without the blur of Windows: looks that leave our windows out of a picture of the screen for a frame or two (`win::without`), one at a time. There
 are two places to look at (`Gaze`): the open panel with some space around it, and the strip along the whole edge that the bar is in. All islands go
 by the strip, so they cannot disagree. Looks come once a second at most while something changes, then less and less often, down to every 2 s; over the bare
 desktop they stop altogether. When windows come, go or move, `Overlay::stir` asks for looks again. The pictures stay in memory only.
+
+With the blur of Windows such looks are not needed, and they would hold up the desktop. All that is left to find out is whether light or dark
+letters are easier to read. For that it is enough to look at what lies *around* the glass, after something has happened to the windows
+(`Overlay::look_beside`), and nothing is hidden for it.
+
+Where `live` has the windows anyway it knows better, and sooner: whenever something changes behind a piece of glass, the middle too, the card draws a few
+points of all that is there (`live::Glance`), ten times a second at most, and nobody waits for it. That goes to the interface as `Msg::Glimpse`, and a look
+only counts where there is none. It also holds while Settings are dragged.
+
+Something as low as the bar is nearly all edge. Between the upper one and the lower one only a few points would be left for what Windows
+blurs, and that is never quite the same: it seems to know only what lies behind the piece itself, while the edge sees what is beside it as well. It
+looked like a stripe. So where the middle would be narrower than one edge, the edge has all of the glass (`Cut::whole`): it bends as it did, and
+goes on, as blurred as it gets, to where both sides meet. Its picture then has a middle, so the nine-grid brush is not hollow, until the piece grows.
 
 Glass must not appear with the wrong picture and correct itself later. So before a panel opens or grows, `Shoot` takes a picture of its place, and
 wherever other glass of ours is in the way (the panel that was open until now, or the bar), it puts in what is known to be behind that.
 Before a hidden bar comes back, `Overlay::foresee` does the same for the strip. Only where nothing is known the desktop picture has to do. `Sight`
 decides which picture a piece of glass shows. When it turns light or dark, its picture, its edge, its rim and its letters go over together (`SHIFT`), the
-letters a little ahead, and then it stays that way for a while (`STAY`).
+letters a little ahead, and then it stays that way for a while (`STAY`). For that the middle waits until the edge is there in the new shade, live
+(`live::Ring::dark`) or still (`Curve::ready`), but no longer than `PATIENCE`; until then the edge is asked for in the colours that are coming
+(`Surface::coming`). Both are then faded by the compositor, in one go and along one curve. If each had a clock of its own, the middle
+would be ahead of the edge, and in something as low as the bar that looks like a stripe.
 
 Glass has no colour of its own unless the user gives it some (`look.shade`). It is light or dark, and its letters the other way round, after what is
 behind it (`Lens::suit`, `look.adapt`); the theme decides in between, and it takes a clear difference to change back. So white stays white
@@ -86,8 +112,8 @@ instead of being held down to grey for the sake of white letters. A `Palette` th
 `Palette::through` holds back only what comes close to the colour of the text. Where a letter would still be below 4.5:1, a shade in the colour of the
 place goes around it (`Palette::halo`), only as strong as needed; mostly there is none. Faint letters are written more strongly there. It comes and goes in small steps on the page as it stands (`Palette::toward`), never with
 another page that fades in: behind a film that made all letters blink. `Mood` decides when: more shade at once, less after five calm
-seconds. Light glass is only for what is light nearly everywhere (`Palette::suits_light`) and has not moved for 2.5 s, and it turns dark at
-once when that is over: in front of black it is a grey slab. So it stays dark in front of a film. On something nearly white the rim and the tiles are
+seconds. Light glass is only for what is light nearly everywhere (`Palette::suits_light`) and stands still: for 0.25 s without anything moving where every
+change is seen (`live::Glance`), otherwise for 2.5 s, and also for ten seconds after it was light twice for a moment only. It turns dark at once when that is over: in front of black it is a grey slab. So it stays dark in front of a film. On something nearly white the rim and the tiles are
 drawn with a trace of shade, as light would not be seen. The shadow is faint and has a hole where the glass is.
 
 The background can also be the *wallpaper* only, without any looks, or *solid* (also used when Windows is told to show no transparency).
@@ -145,31 +171,48 @@ A program with no icon in its file is asked for the one its window shows.
 
 ## What moves behind the glass
 
-Off unless wanted (`look.live`). Other windows lie behind the bar and the open panel, so what is there changes all the time. `live.rs`
-takes the windows there one by one with Windows.Graphics.Capture, as textures. `compose::lens` blurs and bends them in shaders (the same
-formulas as `optics.rs`, which a test compares). Of our own part the blur costs the most, not the bending: so each step of the blur starts
-from the one before, the widest ones are worked out at an eighth of the size, and the flat middle of the glass, where nothing bends, has a
-shader of its own that reads the picture once. The picture goes on a little beyond the outline (`Pane::over`), for the compositor cuts it out: a
-soft edge of its own would let the layers under it shine through as a thin line. Glass that is raised or grows is reported at every step and once
-more where it stays; further than 10 units from there it does without moving pictures, for those are always a moment behind. The still
-picture under them is not kept up to date, so it is made anew the moment they go, and the result goes to the compositor as a swap chain, one for the bar and one for the
-panel once that has arrived. Now and then a small picture of it comes back to memory, without anybody waiting, to choose between
-light and dark glass by. A window that does not change sends no pictures, so glass over a window at rest costs nothing. Taking windows and
-not the screen keeps our own glass out of the picture. The icons of the desktop are in no window; `learned` keeps what looks have
-shown of them.
+Other windows lie behind the bar and the open panel, so what is there changes all the time. In the middle of the glass Windows sees to that.
+The edge has three ways, and takes the cheapest that is right. They go one below the other, and one only leaves when the next is there.
+
+1. **Only light** (`optics::rim`), painted once, for windows that must not be taken, and until there is more.
+2. **One picture** (`optics::ring`), worked out once on another thread: where only the desktop is behind the glass, and until it is known what else there is.
+   Costs nothing from then on.
+3. **Moving pictures**, where other windows are, also those that are in no list of windows, such as menus. `live.rs` takes those that can be seen in an edge one by one with Windows.Graphics.Capture, as textures, puts
+   the edge of the desktop together from them, and `compose::lens` blurs and bends that in shaders (the same formulas as `optics.rs`, which a test compares).
+
+Each piece of glass has a swap chain of its own, as large as the glass will be when it has arrived, with nothing in its middle. It is
+shown through a nine-grid that is tied to the shape of the glass (`Glass::ring`), like the painted edge. So it goes along with the
+glass while that opens, grows or is dragged, without anything having to be drawn for it. It is only drawn when a window
+sends something new *in that edge* (`Zone`, by the dirty regions of each picture), or moves there. A film in the middle of the glass or beside it
+is none of its business, and after a while of that the window is asked for pictures less often. As nobody knows how far these places can be
+trusted, the edge is drawn anyway a second after something was said to have changed elsewhere (`SURE`). A window that does not change sends none at all.
+
+The picture goes on a little beyond the outline (`Pane::over`), for the compositor cuts it out: a soft edge of its own would let the layers
+under it shine through as a thin line. Taking windows and not the screen keeps our own glass out of the picture. While somebody drags a window its place is asked for at every
+step (`wins::HELD`). Behind a menu that lies on a panel is that panel, which nobody can take, so its edge does not move. Its middle shows that panel, blurred, as long as the menu
+lies on it altogether, and otherwise what Windows blurs behind our window (`Glass::lies`).
 
 **It must never be felt anywhere else.** The card also draws the desktop, the pointer and whatever the user is doing. So `pace.rs` allows one
 picture on its way at most, a rest after each many times as long as the card took for it, longer still if it was very late, and the lowest
-priority. A card that was resting needs a moment for its first picture; that alone does not make the next ones rarer. There are at most
-as many pictures as the window sends, up to 60 a second (a fixed 30 fell out of time with films), only for changes near the glass, and only the places with glass are handed to the window manager anew. Devices are made on the card that drives the screen (`device_for`), for a computer may have two. When the
-driver has to be started again, whoever's fault that was, everything that keeps drawing is switched off in the settings
-(`App::card_lost`). `glass.log` says how it goes, without a word about the windows.
+priority. What the card takes is the median of the last five pictures: its clock also runs while it does something else, so a single one says little.
+A card that was resting needs a moment for its first picture; that alone does not make the next ones rarer. There are at most
+as many pictures as the window sends, up to 60 a second (a fixed 30 fell out of time with films). Where the card cannot keep up, the edge moves in bigger
+steps; it does not go away, and the middle is none of its business. Devices are made on the card that drives the screen (`device_for`), for a computer may have two. When the
+driver has to be started again, whoever's fault that was, the edges are left alone for ten minutes
+and the glass around windows is switched off in the settings (`App::card_lost`). `glass.log` says how it goes, without a word about the windows.
 
-Where taking windows is off or fails, the glass goes on with a look now and then (`jobs::behind`). For a look the whole
+`pace.rs` only knows our own pictures, though, and not what the window manager does on their account. For that there is a fuse (`fuse.rs`). While something
+of ours moves, a few pictures of the desktop are timed every second. Under 20 a second three times in a row, or none at all for six seconds, is a crawl: then
+the edges rest, for a minute at first and longer each time, and if that was not enough and nobody else keeps the card busy, the glass does without the blur of
+Windows as well until it is started again or its looks are changed. A copy on trial (`--try`) ends altogether instead, also when the card itself is full for some seconds, says so in
+`glass.log` and in a window, and is put to an end from outside its interface if that no longer answers.
+While the screens are off or locked nothing is timed and no edge moves, and when the screens change what was seen before is forgotten.
+
+Without the blur of Windows the glass goes on with a look now and then (`jobs::behind`). For a look the whole
 desktop is put together anew, twice, so there are long pauses between looks, twelve times as long as the last one took and a second at least.
 
-A window that cannot be taken, or that never sends a picture, is left alone for five seconds; until then the part of the glass in front of
-it looks now and then like without `look.live`. The round corners of windows are clear in their pictures, so windows are laid over each
+A window that cannot be taken, or that never sends a picture, is left alone for five seconds, and each time for twice as long; until then the edge has only its
+light in front of it. That goes for this part of the edge alone (`Lens::blank`): beside such a window it bends what is there as ever. The round corners of windows are clear in their pictures, so windows are laid over each
 other in a shader (`Lens::lay`) and not copied.
 
 The still edge (`Glass::bend`) is a nine-grid: while a pill grows into a panel its edge keeps its width. Stretched with the glass it
@@ -190,12 +233,16 @@ another file name, for Windows keeps processor and memory by the name of the pro
 ## Glass around other windows
 
 `frame.rs` lays a window of our own around the one in use (`look.frame`, off unless wanted). Clicks go through it and the other program is
-never touched. It has a thread of its own that sleeps until Windows reports that the window moved, and draws with the same `compose::lens`.
-What the other window covers cannot be seen, so the surroundings are mirrored there. While the window is dragged, one picture of the
-screen and one of each window below serve for all of the way; with another window behind, it looks again after 2, 4, 8 and at most 16 s,
-and over the bare desktop never. When several pictures in a row come late it hides until the window is let go. Switched on from our own
-settings it goes around the uppermost window of another program. `frame.log` says after each move how many steps, pictures and windows
-there were, and nothing about which.
+never touched. It has a thread of its own that sleeps until Windows reports something, and draws with `Lens::ring`, like the edges of our
+panels, but with a cut of its own (`look.frame_edge`), which ends right over the border of the window.
+
+What the other window covers cannot be seen on the screen, so what is behind the glass is put together (`live::put_together`): the desktop,
+and on it the windows below, each taken by `live::Shot`. A film goes on in the frame, and in front of windows that stand still nothing is
+drawn. While the window is dragged all windows below on that screen are taken, five at most, so that the frame has not to wait for them.
+Of the desktop there is the wallpaper; its icons come from one look at the screen when the window has come to rest, at most every five
+seconds, on another thread. The frame is moved first and drawn after that. When several pictures in a row come late it hides until the
+window is let go. Switched on from our own settings it goes around the uppermost window of another program. Like everything that moves it
+is timed by `pace` and tells `fuse`. `frame.log` has numbers of each move and of films behind the frame, and nothing about which windows.
 
 ## The loop
 
@@ -273,6 +320,8 @@ goes, and a screenshot that nobody took flies back into the pill.
 Whoever asks Explorer for something waits for its answer. That is what the thread `taskbar` is for: the interface only ever leaves a
 request there and goes on, even if Explorer never answers. On the way out it waits two seconds, and leaves the rest to the guard.
 
+Each data folder has one instance (`guard::alone`). A second one of the same build only opens the settings of the first. One of another build
+(`win::other`) asks the first to quit, waits until it has saved and ended, and takes its place. It never ends it by force.
 The bar floats above the windows. With *Keep space for the bar* it reserves its strip as an ordinary app bar instead, so maximised
 windows end above it. A bar that hides by itself reserves nothing. The button in the left corner puts the bar of that screen away until
 it is pressed again (`Side::Corner`); the edge of the screen does not bring it back, because then it would be in the way again.

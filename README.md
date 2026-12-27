@@ -17,7 +17,7 @@ The pictures above, but for the film, are drawn by the program itself (`--render
 It takes the place of the taskbar, the Start menu, Alt+Tab and the quick settings. One native program written in Rust: no browser
 engine, no background service, no account.
 
-> **State: 0.1, a beta.** Expect rough edges. `smooth-glass --try` starts it next to the normal taskbar and changes nothing, so start with that.
+> **State: 0.2, a beta.** Expect rough edges. `smooth-glass --try` starts it next to the normal taskbar and changes nothing, so start with that.
 
 ## What is different from Smooth
 
@@ -28,7 +28,7 @@ The animations are recreations drawn for this page, with made-up data.
 
   ![A ray of light enters glass; red, green and blue each bend by their own amount](docs/images/bend.gif)
 
-- **No grey.** The glass is clear and takes its colours from the screen. *Settings → Appearance* has a slider for the blur and one for a tint. Glass and
+- **No grey.** The glass is clear and takes its colours from the screen. *Settings → Appearance* has a slider for a tint. Glass and
   text turn light or dark after what is behind them.
 
   ![A light window slides behind the bar; the glass turns light and its text dark](docs/images/clear.gif)
@@ -37,7 +37,7 @@ The animations are recreations drawn for this page, with made-up data.
 
   ![The blur slider is dragged; its bead becomes a drop of clear glass](docs/images/drops.gif)
 
-- **What moves behind the glass**, on trial and off at first: windows behind the bar and the panels are seen through the glass as they move.
+- **What moves behind the glass** is seen through it as it moves: blurred by Windows in the middle, bent by us at the edge.
 
   ![A window moves behind quick settings and is seen through the glass](docs/images/live.gif)
 
@@ -178,11 +178,11 @@ without that click, and *Settings → About* has a switch to stop looking.
 
 ## What it costs
 
-More than Smooth. Bending and blurring what is behind the glass takes memory and time on the graphics card that the original does not
-need. An earlier build was compared with Smooth 0.6.0: it used two to three times the memory, and the graphics card had more to do. This
-version has not been measured again, so there are no figures for it here.
+More than Smooth, but only for the edge. What is in the middle of the glass Windows blurs itself, as it does for Smooth. Bending the edge takes
+memory that the original does not need, and time on the graphics card while something moves right behind it. This
+version has not been compared with it yet, so there are no figures for it here.
 
-To spend less, set *Settings → Appearance → Background* to the wallpaper or to solid, and leave the two trials off. `--measure` and the diagnostics mode
+To spend less, set *Settings → Appearance → Background* to the wallpaper or to solid, and leave the glass around windows off. `--measure` and the diagnostics mode
 tell what it costs on your computer; [docs/DESIGN.md](docs/DESIGN.md#what-it-costs) says how.
 
 ## Privacy

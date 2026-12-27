@@ -1004,6 +1004,8 @@ pub struct Surface {
     pub curve: Curve,
     /// Its colours. They suit what is behind it.
     pub pal: Palette,
+    /// Since when it has been waiting for an edge in those, so as to turn light or dark all at once.
+    pub awaits: Option<Instant>,
     /// What that was judged by, and other ones that suit better by now.
     pub judged: Option<(u64, Rect)>,
     pub better: Option<Palette>,
@@ -1014,6 +1016,9 @@ pub struct Surface {
     pub inked: Option<Instant>,
 }
 
+/// How long glass waits for its edge before it turns light or dark without.
+const PATIENCE: Duration = Duration::from_millis(150);
+
 /// Keeps glass from changing its colours with every scene of a film behind it.
 #[derive(Default)]
 pub struct Mood {
@@ -1022,21 +1027,37 @@ pub struct Mood {
     still: Option<Instant>,
     /// When all the shade around its letters was last needed.
     needed: Option<Instant>,
+    /// When anything at all moved there last, and since when it has been light.
+    stirred: Option<Instant>,
+    light: Option<Instant>,
+    /// When it was last light for a moment only, and until when not to trust it because that has happened again.
+    brief: Option<Instant>,
+    wary: Option<Instant>,
 }
 impl Mood {
-    /// Whether it may go from `is` to `new` now, with `seen` behind it (`jobs::lights`). If not, when to ask again.
-    pub fn wait(&mut self, now: Instant, is: &Palette, new: &Palette, seen: Vec<f32>) -> Option<Instant> {
+    /// Whether it may go from `is` to `new` now, with `seen` behind it (`jobs::lights`). If not, when to ask again. `quick`: every
+    /// change there is seen, and at once, and not only what a look now and then happens to find. Then a page that has just come up is
+    /// soon told from a film: that never stands still altogether.
+    pub fn wait(&mut self, now: Instant, is: &Palette, new: &Palette, seen: Vec<f32>, quick: bool) -> Option<Instant> {
         const SURE: Duration = Duration::from_millis(2500);
+        const SOON: Duration = Duration::from_millis(250);
+        const SHORT: Duration = Duration::from_millis(1200);
         const CALM: Duration = Duration::from_secs(5);
+        const WARY: Duration = Duration::from_secs(10);
         let moved = self.seen.iter().zip(&seen).map(|(a, b)| (a - b).abs()).sum::<f32>() / seen.len().max(1) as f32;
         if self.seen.len() != seen.len() || moved > 0.02 {
             self.still = Some(now);
         }
+        if self.seen.len() != seen.len() || moved > 0.012 {
+            self.stirred = Some(now);
+        }
         self.seen = seen;
+        self.wary = self.wary.filter(|t| *t > now);
+        let quiet = self.stirred.filter(|_| quick && self.wary.is_none()).map(|t| t + SOON);
         let until = if is.dark != new.dark {
             // Light glass is for what is light and stays so. As soon as that is over it goes back, or it would be a grey slab. Dark
             // glass is fine in front of anything that moves.
-            self.still.filter(|_| !new.dark).map_or(now, |t| t + SURE)
+            self.still.filter(|_| !new.dark).map_or(now, |t| quiet.map_or(t + SURE, |q| q.min(t + SURE)))
         } else if new.halo.a >= is.halo.a && new.pale == is.pale {
             // More of it is wanted at once, or letters are lost.
             self.needed = Some(now);
@@ -1048,6 +1069,11 @@ impl Mood {
             return Some(until);
         }
         self.needed = Some(now);
+        if is.dark && !new.dark {
+            self.light = Some(now);
+        } else if new.dark && self.light.take().is_some_and(|t| t + SHORT > now) && self.brief.replace(now).is_some_and(|t| t + WARY > now) {
+            self.wary = Some(now + WARY);
+        }
         None
     }
 }
@@ -1060,8 +1086,8 @@ pub struct View {
     pub soft: [Layer; 2],
 }
 /// What the edge has been worked out for: where the glass was, in front of which scene, whether in a hurry, and how
-/// strongly tinted (as bits).
-pub type Bent = (Rect, u64, bool, u32);
+/// strongly tinted (as bits) and how cut.
+pub type Bent = (Rect, u64, bool, (u32, optics::Cut));
 /// What a piece of glass shows of the things behind it.
 #[derive(Default)]
 pub struct Curve {
@@ -1073,14 +1099,33 @@ pub struct Curve {
     pub lens: Option<u64>,
     pub shown: Option<Bent>,
     pub asked: Option<(u64, Bent)>,
-    /// It shows moving pictures instead of all this, and these.
-    pub moving: Option<crate::live::Part>,
+    /// One for the colours that are coming.
+    pub ready: Option<(smooth_platform::image::Pixels, Bent)>,
+    /// Its edge shows moving pictures instead of all this, and these.
+    pub moving: Option<u64>,
+    /// There is only light in its edge, over what Windows blurs.
+    pub rim: Option<Rim>,
+    /// Windows have come, gone or moved since that `shot` was taken.
+    pub past: Option<u64>,
+    /// What was noted last about its edge, in a copy on trial.
+    pub said: Option<String>,
+}
+/// Glass that has the same light in its edge.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Rim {
+    pub wide: u32,
+    pub radius: u32,
+    pub dark: bool,
+    pub cut: optics::Cut,
 }
 
 impl Surface {
     /// `anchor`: the point that stays while the glass grows.
     pub fn new(cx: &Cx, style: &GlassStyle, overlay: (f32, f32), what: &What, r: Rect, anchor: (f32, f32)) -> Result<Surface> {
         let glass = Glass::new(cx.gfx, overlay)?;
+        if matches!(what, What::Menu(_)) {
+            glass.over()?;
+        }
         glass.style(style, &cx.pal)?;
         glass.set_anchor(anchor.0, anchor.1)?;
         let mut s = Surface {
@@ -1093,6 +1138,7 @@ impl Surface {
             rect: r,
             curve: Curve::default(),
             pal: cx.pal,
+            awaits: None,
             judged: None,
             turned: None,
             mood: Mood::default(),
@@ -1163,14 +1209,14 @@ impl Surface {
     }
     /// Colours or sizes changed: start over, without a transition.
     pub fn redo(&mut self, cx: &Cx, style: &GlassStyle) -> Result<()> {
-        (self.curve.lens, self.curve.shown, self.judged) = (None, None, None);
+        (self.curve.lens, self.curve.shown, self.curve.ready, self.judged) = (None, None, None, None);
         self.again(cx, style, Duration::ZERO)
     }
     /// Other colours suit it better. The old ones fade away.
     pub fn recolour(&mut self, cx: &Cx, style: &GlassStyle, time: Duration) -> Result<()> {
         let Some(pal) = self.better else { return Ok(()) };
         if pal.dark != self.pal.dark || time.is_zero() {
-            self.better = None;
+            (self.better, self.awaits) = (None, None);
             if pal.dark != self.pal.dark && !time.is_zero() {
                 self.turned = Some(Instant::now());
             }
@@ -1188,8 +1234,28 @@ impl Surface {
         self.pal = next;
         self.page.paint(&cx.on(next), &self.glass, &self.what, self.rect, false)
     }
+    /// The colours its edge is to have: those that are coming, if it only waits for that.
+    pub fn coming(&self) -> Palette {
+        self.better.filter(|_| self.awaits.is_some()).unwrap_or(self.pal)
+    }
+    /// Whether it should wait before it turns light or dark. `ready`: its edge is there in the new colours, or needs none. It does not
+    /// wait for long.
+    pub fn waits(&mut self, now: Instant, ready: bool) -> bool {
+        if self.better.is_none_or(|p| p.dark == self.pal.dark) {
+            (self.awaits, self.curve.ready) = (None, None);
+            return false;
+        }
+        if ready {
+            self.awaits = None;
+            return false;
+        }
+        now < *self.awaits.get_or_insert(now) + PATIENCE
+    }
     /// When its colours may go a step further, if they have to.
     pub fn next_ink(&self) -> Option<Instant> {
+        if let (Some(t), Some(_)) = (self.awaits, self.better) {
+            return Some(t + PATIENCE);
+        }
         self.better.map(|_| self.inked.map_or_else(Instant::now, |t| t + INK_STEP))
     }
     fn again(&mut self, cx: &Cx, style: &GlassStyle, time: Duration) -> Result<()> {
@@ -1262,7 +1328,7 @@ mod tests {
         for i in 0..100u32 {
             let new = film[(i / 4) as usize % film.len()];
             // Something always moves a little.
-            if mood.wait(start + look * i, &is, &new, vec![0.03 * (i % 2) as f32; 8]).is_none() && new != is {
+            if mood.wait(start + look * i, &is, &new, vec![0.03 * (i % 2) as f32; 8], false).is_none() && new != is {
                 turns += (new.dark != is.dark) as u32;
                 shades += (new.dark == is.dark) as u32;
                 is = new;
@@ -1272,15 +1338,53 @@ mod tests {
         assert!(shades < 12, "{shades}");
         // A white page that stays is another matter.
         let t = start + Duration::from_secs(100);
-        assert!(mood.wait(t, &dark, &light, vec![1.0; 8]).is_some());
-        assert!(mood.wait(t + look, &dark, &light, vec![1.0; 8]).is_some());
-        assert!(mood.wait(t + look * 4, &dark, &light, vec![1.0; 8]).is_none());
+        assert!(mood.wait(t, &dark, &light, vec![1.0; 8], false).is_some());
+        assert!(mood.wait(t + look, &dark, &light, vec![1.0; 8], false).is_some());
+        assert!(mood.wait(t + look * 4, &dark, &light, vec![1.0; 8], false).is_none());
         // And light glass turns dark at once.
-        assert!(mood.wait(t + look * 5, &light, &dark, vec![0.0; 8]).is_none());
+        assert!(mood.wait(t + look * 5, &light, &dark, vec![0.0; 8], false).is_none());
         let t = t + Duration::from_secs(20);
-        assert!(mood.wait(t, &shaded, &shaded, vec![0.5; 8]).is_none());
-        assert_eq!(mood.wait(t + Duration::from_secs(1), &shaded, &dark, vec![0.5; 8]), Some(t + Duration::from_secs(5)));
-        assert!(mood.wait(t + Duration::from_secs(5), &shaded, &dark, vec![0.5; 8]).is_none());
+        assert!(mood.wait(t, &shaded, &shaded, vec![0.5; 8], false).is_none());
+        assert_eq!(mood.wait(t + Duration::from_secs(1), &shaded, &dark, vec![0.5; 8], false), Some(t + Duration::from_secs(5)));
+        assert!(mood.wait(t + Duration::from_secs(5), &shaded, &dark, vec![0.5; 8], false).is_none());
+    }
+    /// The same where every change is seen at once.
+    #[test]
+    fn a_page_is_soon_told_from_a_film() {
+        let dark = Palette::new(true, smooth_core::color::rgb(0x7aa2f7), 0.0);
+        let light = Palette::new(false, smooth_core::color::rgb(0x7aa2f7), 0.0);
+        let (start, ms) = (Instant::now(), Duration::from_millis);
+        // What was seen, from when on, and what suits it. Returns when the glass turned.
+        let run = |mood: &mut Mood, from: u64, to: u64, seen: &dyn Fn(u64) -> (f32, bool)| {
+            let (mut is, mut turns) = (if seen(from).1 { light } else { dark }, vec![]);
+            for t in (from..to).step_by(50) {
+                let (v, bright) = seen(t);
+                let new = if bright { light } else { dark };
+                if mood.wait(start + ms(t), &is, &new, vec![v; 8], true).is_none() && new.dark != is.dark {
+                    is = new;
+                    turns.push(t);
+                }
+            }
+            turns
+        };
+        // A white page comes up, in a few steps, and is gone after ten seconds.
+        let page = |t: u64| match t {
+            0..1000 | 11000.. => (0.1, false),
+            1000..1200 => (0.8 + (t - 1000) as f32 / 1000.0, true),
+            _ => (1.0, true),
+        };
+        let turns = run(&mut Mood::default(), 0, 15000, &page);
+        assert!(turns.len() == 2 && (1200..=1450).contains(&turns[0]) && turns[1] == 11000, "{turns:?}");
+        // A film with bright scenes that never quite stand still.
+        let film = |t: u64| (if (t / 2000).is_multiple_of(2) { 0.1 } else { 0.9 } + (t / 100 % 3) as f32 * 0.03, t / 2000 % 2 == 1);
+        assert!(run(&mut Mood::default(), 0, 60000, &film).is_empty());
+        // One with bright pictures that do stand still, for a second each: it is taken in twice, and then no more for a while.
+        let slides = |t: u64| (if (t / 1000).is_multiple_of(2) { 0.1 } else { 0.9 }, t / 1000 % 2 == 1);
+        assert_eq!(run(&mut Mood::default(), 0, 13000, &slides).len(), 4);
+        // One that comes up only once for a moment does not hold up the next.
+        let twice = |t: u64| (if (1000..1800).contains(&t) || t >= 4000 { 0.9 } else { 0.1 }, (1000..1800).contains(&t) || t >= 4000);
+        let turns = run(&mut Mood::default(), 0, 8000, &twice);
+        assert!(turns.len() == 3 && turns[2] < 4400, "{turns:?}");
     }
     #[test]
     fn strips_meet_without_sharing_a_pixel() {

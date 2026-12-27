@@ -44,13 +44,21 @@ struct Job {
     dark: f32,
     fade: f32,
     over: f32,
-    unused: [f32; 3],
+    open: f32,
+    joins: f32,
+    shine: f32,
+    frost: [f32; 4],
+    /// Red, green, blue.
+    index: [f32; 3],
+    soft: f32,
+    even: f32,
+    whole: f32,
+    spare: [f32; 2],
 }
 #[repr(C)]
 struct Pass {
     step: [f32; 2],
-    sigma: f32,
-    spare: f32,
+    sigma: [f32; 2],
 }
 
 /// A texture that is drawn into and then read.
@@ -67,11 +75,13 @@ pub struct Scene {
     sharp: Option<(ID3D11Texture2D, ID3D11ShaderResourceView)>,
     small: Sheet,
     spare: Sheet,
-    steps: [Sheet; 3],
+    /// Three for whole pieces of glass, two for only their edge.
+    steps: Vec<Sheet>,
     /// Half that size again, for what is so blurred that nobody can tell: from the small picture on its way to the last two steps.
-    spare_half: Sheet,
-    half: bool,
+    spare_half: Option<Sheet>,
     pub at: Rect,
+    /// There are places in it of which nothing is known (`Lens::blank`). In front of them an edge has only its light.
+    pub open: bool,
 }
 
 /// One piece of glass. Everything in pixels of the screen, but `scale`: pixels per unit of the interface.
@@ -93,8 +103,10 @@ pub struct Lens {
     shrink: ID3D11PixelShader,
     blur: ID3D11PixelShader,
     pane: ID3D11PixelShader,
-    middle: ID3D11PixelShader,
+    ring: ID3D11PixelShader,
     lay: ID3D11PixelShader,
+    blank: ID3D11PixelShader,
+    desk: ID3D11PixelShader,
     job: ID3D11Buffer,
     pass: ID3D11Buffer,
     near: ID3D11SamplerState,
@@ -170,9 +182,10 @@ impl Lens {
             };
             let mut over = None;
             device.CreateBlendState(&blend, Some(&mut over))?;
-            let (shrink, blur, pane, middle, lay) = (shader(s!("shrink"))?, shader(s!("blur"))?, shader(s!("pane"))?, shader(s!("middle"))?, shader(s!("lay"))?);
+            let (shrink, blur, pane, ring, lay, blank, desk) =
+                (shader(s!("shrink"))?, shader(s!("blur"))?, shader(s!("pane"))?, shader(s!("ring"))?, shader(s!("lay"))?, shader(s!("blank"))?, shader(s!("desk"))?);
             let (job, pass) = (buffer(size_of::<Job>())?, buffer(size_of::<Pass>())?);
-            Ok(Lens { all: all.ok_or(Error::empty())?, near: near.ok_or(Error::empty())?, over: over.ok_or(Error::empty())?, shrink, blur, pane, middle, lay, job, pass, device, context })
+            Ok(Lens { all: all.ok_or(Error::empty())?, near: near.ok_or(Error::empty())?, over: over.ok_or(Error::empty())?, shrink, blur, pane, ring, lay, blank, desk, job, pass, device, context })
         }
     }
 
@@ -197,7 +210,8 @@ impl Lens {
     pub fn canvas(&self, w: u32, h: u32) -> Result<ID3D11Texture2D> {
         self.texture(w, h, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, None)
     }
-    fn view(&self, t: &ID3D11Texture2D) -> Result<ID3D11ShaderResourceView> {
+    /// To read from it.
+    pub fn view(&self, t: &ID3D11Texture2D) -> Result<ID3D11ShaderResourceView> {
         let mut v = None;
         unsafe { self.device.CreateShaderResourceView(t, None, Some(&mut v))? };
         v.ok_or(Error::empty())
@@ -224,8 +238,6 @@ impl Lens {
     pub fn prepare(&self, kept: &mut Option<Scene>, picture: &ID3D11Texture2D, at: Rect, blur: f32) -> Result<()> {
         let mut d = D3D11_TEXTURE2D_DESC::default();
         unsafe { picture.GetDesc(&mut d) };
-        let size = (d.Width, d.Height);
-        let (w, h) = (d.Width.div_ceil(LESS), d.Height.div_ceil(LESS));
         // As many times as soft as the one before, like the pictures `optics::edge` is given.
         let full = (blur * d.Width as f32 / at.w.max(1.0) / LESS as f32).max(1.0);
         // Three passes of a box this wide are nearly this Gaussian.
@@ -233,11 +245,23 @@ impl Lens {
             let r = (full / part).round().max(1.0);
             (((2.0 * r + 1.0).powi(2) - 1.0) / 4.0).sqrt()
         });
-        let half = sigma[1] > 2.4;
-        if kept.as_ref().is_none_or(|s| s.size != size || s.half != half) {
+        self.blurs(kept, picture, at, &sigma, sigma[1] > 2.4)
+    }
+    /// The same for `ring`, which needs only what is near the edge, and that not blurred as far. `k`: pixels per unit.
+    pub fn prepare_ring(&self, kept: &mut Option<Scene>, picture: &ID3D11Texture2D, at: Rect, k: f32, cut: &optics::Cut) -> Result<()> {
+        self.blurs(kept, picture, at, &cut.blurs(k).map(|px| px / LESS as f32), false)
+    }
+    /// `sigma`: how far each step is blurred, in points of the small picture.
+    fn blurs(&self, kept: &mut Option<Scene>, picture: &ID3D11Texture2D, at: Rect, sigma: &[f32], half: bool) -> Result<()> {
+        let mut d = D3D11_TEXTURE2D_DESC::default();
+        unsafe { picture.GetDesc(&mut d) };
+        let size = (d.Width, d.Height);
+        let (w, h) = (d.Width.div_ceil(LESS), d.Height.div_ceil(LESS));
+        if kept.as_ref().is_none_or(|s| s.size != size || s.spare_half.is_some() != half || s.steps.len() != sigma.len()) {
             let one = || self.sheet(w, h);
             let less = || if half { self.sheet(w.div_ceil(2), h.div_ceil(2)) } else { self.sheet(w, h) };
-            *kept = Some(Scene { size, sharp: None, small: one()?, spare: one()?, steps: [one()?, less()?, less()?], spare_half: less()?, half, at });
+            let steps = (0..sigma.len()).map(|i| if i == 0 { one() } else { less() }).collect::<Result<_>>()?;
+            *kept = Some(Scene { size, sharp: None, small: one()?, spare: one()?, steps, spare_half: if half { Some(less()?) } else { None }, at, open: false });
         }
         let s = kept.as_mut().ok_or(Error::empty())?;
         if s.sharp.as_ref().is_none_or(|(t, _)| t != picture) {
@@ -246,22 +270,21 @@ impl Lens {
         s.at = at;
         let sharp = s.sharp.as_ref().map(|p| &p.1).ok_or(Error::empty())?;
         self.pass(&self.shrink, sharp, &s.small, [1.0 / d.Width as f32, 1.0 / d.Height as f32], 1.0);
-        let soften = |from: &Sheet, spare: &Sheet, to: &Sheet, sigma: f32| {
-            let (w, h) = spare.size;
-            self.pass(&self.blur, &from.from, spare, [1.0 / w as f32, 0.0], sigma);
-            self.pass(&self.blur, &spare.from, to, [0.0, 1.0 / h as f32], sigma);
-        };
         // Each goes on from the one before, so that only what is missing has to be added: blurs add up by their squares.
-        let more = |to: f32, from: f32| (to * to - from * from).max(0.0).sqrt();
-        let k = if half { 0.5 } else { 1.0 };
-        soften(&s.small, &s.spare, &s.steps[0], sigma[0]);
-        soften(&s.steps[0], &s.spare_half, &s.steps[1], more(sigma[1], sigma[0]) * k);
-        soften(&s.steps[1], &s.spare_half, &s.steps[2], more(sigma[2], sigma[1]) * k);
+        let (mut from, mut was) = (&s.small, 0.0f32);
+        for (i, (to, sigma)) in s.steps.iter().zip(sigma).enumerate() {
+            let (spare, k) = s.spare_half.as_ref().filter(|_| i > 0).map_or((&s.spare, 1.0), |h| (h, 0.5));
+            let more = (sigma * sigma - was * was).max(0.0).sqrt() * k;
+            let (w, h) = spare.size;
+            self.pass(&self.blur, &from.from, spare, [1.0 / w as f32, 0.0], more);
+            self.pass(&self.blur, &spare.from, to, [0.0, 1.0 / h as f32], more);
+            (from, was) = (to, *sigma);
+        }
         Ok(())
     }
     fn pass(&self, shader: &ID3D11PixelShader, from: &ID3D11ShaderResourceView, to: &Sheet, step: [f32; 2], sigma: f32) {
         let (w, h) = to.size;
-        unsafe { self.context.UpdateSubresource(&self.pass, 0, None, &Pass { step, sigma, spare: 0.0 } as *const _ as _, 0, 0) };
+        unsafe { self.context.UpdateSubresource(&self.pass, 0, None, &Pass { step, sigma: [sigma; 2] } as *const _ as _, 0, 0) };
         self.draw(shader, None, &[Some(from.clone())], &to.to, (0.0, 0.0, w as f32, h as f32));
     }
     fn draw(&self, shader: &ID3D11PixelShader, over: Option<&ID3D11BlendState>, from: &[Option<ID3D11ShaderResourceView>], to: &ID3D11RenderTargetView, (x, y, w, h): (f32, f32, f32, f32)) {
@@ -284,12 +307,19 @@ impl Lens {
     }
 
     /// Lay a picture over what is in `to`, point for point: `at` is where its corner comes to lie, and only what is in `part` of
-    /// the target is touched. What is clear in it stays clear.
-    pub fn lay(&self, picture: &ID3D11Texture2D, to: &ID3D11RenderTargetView, at: (i32, i32), part: (u32, u32, u32, u32)) -> Result<()> {
-        let from = self.view(picture)?;
-        unsafe { self.context.UpdateSubresource(&self.pass, 0, None, &Pass { step: [-at.0 as f32, -at.1 as f32], sigma: 0.0, spare: 0.0 } as *const _ as _, 0, 0) };
-        self.draw(&self.lay, Some(&self.over), &[Some(from)], to, (part.0 as f32, part.1 as f32, part.2 as f32, part.3 as f32));
-        Ok(())
+    /// the target is touched. What is clear in it stays clear. `by`: how many of its points go on one of the target, 1 for as it is.
+    pub fn lay(&self, picture: &ID3D11ShaderResourceView, to: &ID3D11RenderTargetView, at: (i32, i32), part: Rect, by: [f32; 2]) {
+        unsafe { self.context.UpdateSubresource(&self.pass, 0, None, &Pass { step: [-at.0 as f32, -at.1 as f32], sigma: by } as *const _ as _, 0, 0) };
+        self.draw(&self.lay, Some(&self.over), &[Some(picture.clone())], to, (part.x, part.y, part.w, part.h));
+    }
+    /// Nothing is known of what is in `part` of the target.
+    pub fn blank(&self, to: &ID3D11RenderTargetView, part: Rect) {
+        self.draw(&self.blank, None, &[], to, (part.x, part.y, part.w, part.h));
+    }
+    /// The desktop picture into `part` of the target, whose corner lies at `origin` on the screen. `screen`: the size of that.
+    pub fn desk(&self, picture: &ID3D11ShaderResourceView, screen: (f32, f32), to: &ID3D11RenderTargetView, origin: (f32, f32), part: Rect) {
+        unsafe { self.context.UpdateSubresource(&self.pass, 0, None, &Pass { step: [origin.0, origin.1], sigma: [screen.0, screen.1] } as *const _ as _, 0, 0) };
+        self.draw(&self.desk, None, &[Some(picture.clone())], to, (part.x, part.y, part.w, part.h));
     }
 
     pub fn clear(&self, to: &ID3D11RenderTargetView) {
@@ -302,8 +332,20 @@ impl Lens {
     }
     /// The same, mixed with what is there already: at `fade` 1 nothing is left of that. Glass turns light or dark this way.
     pub fn glass_at(&self, to: &ID3D11RenderTargetView, origin: (f32, f32), p: &Pane, s: &Scene, pal: &Palette, fade: f32) {
+        self.piece(&self.pane, to, origin, p, s, pal, fade);
+    }
+    /// Only the edge, up to `fade` over what is there: what Windows blurs is to be seen in the middle. `s` is from `prepare_ring`.
+    pub fn ring(&self, to: &ID3D11RenderTargetView, origin: (f32, f32), p: &Pane, s: &Scene, pal: &Palette, fade: f32) {
+        self.piece(&self.ring, to, origin, p, s, pal, fade);
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn piece(&self, shader: &ID3D11PixelShader, to: &ID3D11RenderTargetView, origin: (f32, f32), p: &Pane, s: &Scene, pal: &Palette, fade: f32) {
         let Some((_, sharp)) = &s.sharp else { return };
+        let ring = *shader == self.ring;
+        let whole = ring && pal.cut.whole(p.glass.w / p.scale, p.glass.h / p.scale);
+        let (vivid, [a, e, o]) = optics::frost(pal.dark);
         let body = pal.body();
+        let [blue, green, red] = pal.cut.indices();
         let job = Job {
             glass: four(p.glass),
             at: four(s.at),
@@ -315,52 +357,35 @@ impl Lens {
             radius: p.radius,
             hole_radius: p.hole.map_or(0.0, |h| h.1),
             k: p.scale,
-            wide: (optics::bevel(p.glass.w / p.scale, p.glass.h / p.scale) * p.scale).max(1.0),
+            wide: (pal.cut.bevel(p.glass.w / p.scale, p.glass.h / p.scale) * p.scale).max(1.0),
             dark: if pal.dark { 1.0 } else { 0.0 },
             fade,
             over: p.over,
-            unused: [0.0; 3],
+            open: if s.open { 1.0 } else { 0.0 },
+            joins: pal.cut.joins,
+            shine: pal.cut.shine,
+            frost: [vivid, a, e, o],
+            index: [red, green, blue],
+            soft: pal.cut.soft,
+            even: pal.cut.even(),
+            whole: if whole { 1.0 } else { 0.0 },
+            spare: [0.0; 2],
         };
-        let from = [sharp, &s.steps[0].from, &s.steps[1].from, &s.steps[2].from].map(|v| Some(v.clone()));
+        let from: Vec<_> = [sharp].into_iter().chain(s.steps.iter().map(|s| &s.from)).map(|v| Some(v.clone())).collect();
         // Whole pixels, with one to spare for the soft outline.
         let more = p.over.ceil() + 1.0;
         let (x, y) = ((p.glass.x - origin.0).floor() - more, (p.glass.y - origin.1).floor() - more);
         unsafe { self.context.UpdateSubresource(&self.job, 0, None, &job as *const _ as _, 0, 0) };
         let all = rect(x, y, p.glass.w.ceil() + 2.0 * more + 1.0, p.glass.h.ceil() + 2.0 * more + 1.0);
-        // The edge has to be worked out. Within it the glass is flat and shows what is behind with a single look at each point.
+        // Within the edge there is nothing of a ring, unless it has all of the glass.
         let flat = p.glass.offset(-origin.0, -origin.1).inset(job.wide, job.wide);
-        let flat = (p.hole.is_none() && flat.w > 8.0 && flat.h > 8.0).then(|| (flat, (p.radius.min(p.glass.w / 2.0).min(p.glass.h / 2.0) - job.wide).max(0.0)));
+        let flat = (ring && !whole && flat.w > 8.0 && flat.h > 8.0).then(|| (flat, (p.radius.min(p.glass.w / 2.0).min(p.glass.h / 2.0) - job.wide).max(0.0)));
         let hole = p.hole.map(|(h, r)| (h.offset(-origin.0, -origin.1), r)).or(flat);
         for b in bands(all, hole).into_iter().filter(|b| b.w > 0.0 && b.h > 0.0) {
-            self.draw(&self.pane, Some(&self.over), &from, to, (b.x, b.y, b.w, b.h));
-        }
-        let [_, _, left, right] = bands(all, hole);
-        if flat.is_some() && right.x > left.right() && left.h > 0.0 {
-            self.draw(&self.middle, Some(&self.over), &from, to, (left.right(), left.y, right.x - left.right(), left.h));
+            self.draw(shader, Some(&self.over), &from, to, (b.x, b.y, b.w, b.h));
         }
     }
 
-    /// Send the small picture of what lies behind on its way to memory. `fetched` tells when it is there.
-    pub fn fetch(&self, s: &Scene) -> Result<ID3D11Texture2D> {
-        unsafe {
-            // Half the size, like the pictures of a look: the still glass is made from it when the moving one ends.
-            let (_, sharp) = s.sharp.as_ref().ok_or(Error::empty())?;
-            let (w, h) = (s.size.0.div_ceil(2), s.size.1.div_ceil(2));
-            let half = self.sheet(w, h)?;
-            self.pass(&self.shrink, sharp, &half, [0.5 / s.size.0 as f32, 0.5 / s.size.1 as f32], 1.0);
-            let small: ID3D11Texture2D = half.to.GetResource()?.cast()?;
-            let copy = self.staging(&small)?;
-            self.context.CopyResource(&copy, &small);
-            self.context.Flush();
-            Ok(copy)
-        }
-    }
-    /// Its size and its points, or `None` while the card is still busy. Never waits.
-    pub fn fetched(&self, t: &ID3D11Texture2D) -> Option<(u32, u32, Vec<u8>)> {
-        let mut d = D3D11_TEXTURE2D_DESC::default();
-        unsafe { t.GetDesc(&mut d) };
-        Some((d.Width, d.Height, self.lines(t, D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32).ok()?))
-    }
     fn staging(&self, t: &ID3D11Texture2D) -> Result<ID3D11Texture2D> {
         let mut d = D3D11_TEXTURE2D_DESC::default();
         unsafe { t.GetDesc(&mut d) };
@@ -454,9 +479,10 @@ mod tests {
         let wall = lens.upload(8, 4, &[200, 200, 200, 255].repeat(32)).unwrap();
         unsafe { lens.context.CopyResource(&to, &wall) };
         // Its first column hangs out on the left.
-        let part = |x: i32, from: u32, wide: u32| lens.lay(&lens.upload(4, 4, &window).unwrap(), &lens.target(&to).unwrap(), (x, 1), (from, 1, wide, 3)).unwrap();
-        part(-1, 0, 3);
-        part(4, 4, 4);
+        let picture = lens.view(&lens.upload(4, 4, &window).unwrap()).unwrap();
+        let part = |x: i32, from: f32, wide: f32| lens.lay(&picture, &lens.target(&to).unwrap(), (x, 1), rect(from, 1.0, wide, 3.0), [1.0; 2]);
+        part(-1, 0.0, 3.0);
+        part(4, 4.0, 4.0);
         let px = lens.read(&to).unwrap();
         let at = |x: usize, y: usize| px[(y * 8 + x) * 4..][..4].to_vec();
         assert_eq!(at(0, 0), [200, 200, 200, 255], "above it");
@@ -464,6 +490,18 @@ mod tests {
         assert!(at(1, 2)[0].abs_diff(140) < 2 && at(1, 2)[1].abs_diff(100) < 2, "{:?}", at(1, 2));
         assert_eq!(at(4, 3), [200, 200, 200, 255], "its corner is clear");
         assert_eq!(at(7, 3), [1, 2, 3, 255]);
+    }
+    #[test]
+    fn a_window_that_windows_enlarges_fills_its_place() {
+        let lens = Lens::new(device().unwrap()).unwrap();
+        let to = lens.canvas(8, 8).unwrap();
+        let window: Vec<u8> = [[10, 20, 30, 255], [10, 20, 30, 255], [200, 100, 50, 255], [200, 100, 50, 255]].concat().repeat(4);
+        let picture = lens.view(&lens.upload(4, 4, &window).unwrap()).unwrap();
+        lens.lay(&picture, &lens.target(&to).unwrap(), (0, 0), rect(0.0, 0.0, 8.0, 8.0), [0.5; 2]);
+        let px = lens.read(&to).unwrap();
+        let at = |x: usize, y: usize| px[(y * 8 + x) * 4..][..4].to_vec();
+        assert_eq!((at(0, 0), at(2, 7)), (vec![10, 20, 30, 255], vec![10, 20, 30, 255]));
+        assert_eq!((at(5, 0), at(7, 7)), (vec![200, 100, 50, 255], vec![200, 100, 50, 255]));
     }
     #[test]
     fn the_card_and_the_processor_agree() {
@@ -519,6 +557,57 @@ mod tests {
             let mean = sum as f64 / n as f64;
             println!("dark {dark}, shade {shade}: {mean:.2} on the whole, {worst} at worst, {n} values");
             assert!(n > 40_000 && mean < 3.0, "{mean} of 255 apart");
+        }
+    }
+    /// The same for glass in which Windows shows the rest. Here it also matters how much of that the edge lets through.
+    #[test]
+    fn card_and_processor_agree_about_the_edge_alone() {
+        let lens = Lens::new(device().unwrap()).unwrap();
+        let (w, h) = (480usize, 320usize);
+        let px: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let c = if (i % w / 40 + i / w / 40) % 2 == 0 { rgb(0xe07030) } else { rgb(0x2050b0) };
+                [c.b, c.g, c.r, 1.0].map(|v| (v * 255.0) as u8)
+            })
+            .collect();
+        let at = rect(0.0, 0.0, w as f32, h as f32);
+        let (panel, k) = ((rect(60.0, 50.0, 360.0, 220.0), 24.0), 1.0);
+        let pill = (rect(60.0, 50.0, 360.0, 50.0), 25.0);
+        fn less(b: &[u8], at: Rect) -> Behind<'_> {
+            Behind { w: (at.w / 4.0) as u32, h: (at.h / 4.0) as u32, bgra: b, at }
+        }
+        let other = optics::Cut { wide: 32.0, index: 1.8, parts: 1.6, soft: 0.3, joins: 0.95, shine: 0.5, gradual: 0.6 };
+        for ((glass, radius), dark, cut) in [(panel, false, optics::Cut::USUAL), (panel, true, optics::Cut::PLAIN), (panel, true, other), (pill, true, optics::Cut::USUAL), (pill, false, other)] {
+            let mut scene = None;
+            lens.prepare_ring(&mut scene, &lens.upload(w as u32, h as u32, &px).unwrap(), at, k, &cut).unwrap();
+            // The processor gets the pictures that the card has blurred.
+            let scene = scene.unwrap();
+            let soft: Vec<Vec<u8>> = scene.steps.iter().map(|s| lens.read(&unsafe { s.to.GetResource() }.unwrap().cast().unwrap()).unwrap()).collect();
+            let pal = Palette { cut, ..Palette::new(dark, vivid(rgb(0x3080f0)), 0.2) };
+            let want = optics::ring(glass, radius, k, &[Behind { w: w as u32, h: h as u32, bgra: &px, at }, less(&soft[0], at), less(&soft[1], at)], &pal);
+            let out = lens.canvas(w as u32, h as u32).unwrap();
+            let to = lens.target(&out).unwrap();
+            lens.clear(&to);
+            lens.ring(&to, (0.0, 0.0), &Pane { glass, radius, hole: None, scale: k, over: 3.0 }, &scene, &pal, 1.0);
+            let got = lens.read(&out).unwrap();
+            let middle = (glass.cy() as usize * w + 240) * 4 + 3;
+            assert_eq!(got[middle], if glass == pill.0 { 255 } else { 0 }, "only something low has an edge in its middle");
+            let (mut sum, mut n, mut worst) = (0u64, 0u64, 0u8);
+            let gw = glass.w as usize;
+            for y in 0..glass.h as usize {
+                for x in 0..gw {
+                    let (a, b) = (&want[(y * gw + x) * 4..][..4], &got[((y + 50) * w + x + 60) * 4..][..4]);
+                    if a[3] > 0 && b[3] > 0 {
+                        for c in 0..4 {
+                            let d = a[c].abs_diff(b[c]);
+                            (sum, n, worst) = (sum + d as u64, n + 1, worst.max(d));
+                        }
+                    }
+                }
+            }
+            let mean = sum as f64 / n as f64;
+            println!("edge, dark {dark}: {mean:.2} on the whole, {worst} at worst, {n} values");
+            assert!(n > 60_000 && mean < 3.0, "{mean} of 255 apart");
         }
     }
     #[test]
@@ -607,7 +696,18 @@ mod tests {
                     lens.glass(&to, (0.0, 0.0), &Pane { glass: *r, radius: *q, hole: None, scale: 1.5, over: 0.0 }, scene.as_ref().unwrap(), &pal);
                 }
             });
-            println!("{name}: copy {copy:.2} ms, blur {blur:.2} ms, glass {glass:.2} ms");
+            let mut near = None;
+            let edges = [optics::Cut::PLAIN, optics::Cut::USUAL, optics::Cut { gradual: 1.0, ..optics::Cut::USUAL }].map(|cut| {
+                let pal = Palette { cut, ..pal };
+                time(&mut || {
+                    lens.prepare_ring(&mut near, &behind, at, 1.5, &cut).unwrap();
+                    lens.clear(&to);
+                    for (r, q) in &panes {
+                        lens.ring(&to, (0.0, 0.0), &Pane { glass: *r, radius: *q, hole: None, scale: 1.5, over: 0.0 }, near.as_ref().unwrap(), &pal, 1.0);
+                    }
+                })
+            });
+            println!("{name}: copy {copy:.2} ms, blur {blur:.2} ms, glass {glass:.2} ms; its edge alone, blur and all: {edges:.2?} ms");
         }
     }
 }

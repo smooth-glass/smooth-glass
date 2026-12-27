@@ -134,19 +134,49 @@ impl Drop for Gauge {
         unsafe { PdhCloseQuery(self.query) };
     }
 }
+/// How busy the cards are.
+pub struct Load(Gauge);
+impl Load {
+    pub fn new() -> Option<Load> {
+        Gauge::of(false).ok().map(Load)
+    }
+    /// The one that has most to do for us and the desktop since the last time, in percent: with that, and with everybody else.
+    pub fn read(&mut self) -> (f64, f64) {
+        let r = self.0.read();
+        busiest(&r, std::process::id())
+    }
+}
+fn busiest(r: &Reading, own: u32) -> (f64, f64) {
+    let mut cards: BTreeMap<&str, (f64, f64)> = BTreeMap::new();
+    for (card, _, pid, v) in r.card.iter().filter(|c| c.1 == "3d") {
+        let c = cards.entry(card).or_default();
+        if *pid == own || r.names.get(pid).is_some_and(|n| n == "dwm.exe") {
+            c.0 += v;
+        } else {
+            c.1 += v;
+        }
+    }
+    cards.into_values().max_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))).unwrap_or_default()
+}
 impl Gauge {
     fn new() -> Result<Gauge> {
+        Gauge::of(true)
+    }
+    /// `all`: not only how busy the cards are. The rest costs more to ask for.
+    fn of(all: bool) -> Result<Gauge> {
         let fine = |r: u32| if r == 0 { Ok(()) } else { Err(Error::from_hresult(HRESULT(r as i32))) };
         unsafe {
             let mut query = PDH_HQUERY::default();
             fine(PdhOpenQueryW(None, 0, &mut query))?;
             let mut g = Gauge { query, card: Default::default(), card_memory: Default::default(), cpu: Default::default(), memory: Default::default(), cards: vec![] };
             // Where one of them is not there, nothing can be read from it, and the notes say so.
-            PdhAddEnglishCounterW(query, w!(r"\Process(*)\% Processor Time"), 0, &mut g.cpu);
-            PdhAddEnglishCounterW(query, w!(r"\Process(*)\Working Set - Private"), 0, &mut g.memory);
             PdhAddEnglishCounterW(query, w!(r"\GPU Engine(*)\Utilization Percentage"), 0, &mut g.card);
-            PdhAddEnglishCounterW(query, w!(r"\GPU Process Memory(*)\Dedicated Usage"), 0, &mut g.card_memory[0]);
-            PdhAddEnglishCounterW(query, w!(r"\GPU Process Memory(*)\Shared Usage"), 0, &mut g.card_memory[1]);
+            if all {
+                PdhAddEnglishCounterW(query, w!(r"\Process(*)\% Processor Time"), 0, &mut g.cpu);
+                PdhAddEnglishCounterW(query, w!(r"\Process(*)\Working Set - Private"), 0, &mut g.memory);
+                PdhAddEnglishCounterW(query, w!(r"\GPU Process Memory(*)\Dedicated Usage"), 0, &mut g.card_memory[0]);
+                PdhAddEnglishCounterW(query, w!(r"\GPU Process Memory(*)\Shared Usage"), 0, &mut g.card_memory[1]);
+            }
             PdhCollectQueryData(query);
             if let Ok(f) = CreateDXGIFactory1::<IDXGIFactory1>() {
                 g.cards = (0..).map_while(|n| f.EnumAdapters1(n).ok()?.GetDesc1().ok()).map(|d| (luid(d.AdapterLuid), util::text(&d.Description))).collect();
@@ -336,5 +366,13 @@ mod tests {
         assert_eq!(l[1], "processor: Smooth Glass 1.5 %, desktop 2.0 %, others 4.0 %");
         assert_eq!(l[2], "memory of Smooth Glass: 50 MB, and 3 MB for the cards");
         assert!(!l.concat().contains("secret"));
+        assert_eq!(busiest(&r, 1), (7.0, 12.0));
+        // A game on the other card does not hide what we do on this one.
+        let two = Reading { card: vec![("Other".into(), "3d".into(), 3, 95.0), card(2, 92.0)], names: r.names.clone(), ..Default::default() };
+        assert_eq!(busiest(&two, 1), (92.0, 0.0));
+        // Only the one with the most to do counts, and only its drawing.
+        let r = Reading { card: vec![("Other".into(), "3d".into(), 3, 1.0), ("Card".into(), "videodecode".into(), 3, 70.0), card(2, 40.0)], ..r };
+        assert_eq!(busiest(&r, 1), (40.0, 0.0));
+        assert_eq!(busiest(&Reading::default(), 1), (0.0, 0.0));
     }
 }

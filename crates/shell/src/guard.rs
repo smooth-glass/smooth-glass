@@ -3,7 +3,7 @@
 use smooth_platform::{taskbar, util};
 use std::os::windows::process::CommandExt;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::core::HSTRING;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Threading::*;
@@ -77,7 +77,14 @@ fn name() -> HSTRING {
     HSTRING::from(format!("Local\\SmoothGlassShell-{id:016x}"))
 }
 fn running() -> bool {
-    unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, &name()).map(|m| CloseHandle(m)).is_ok() }
+    match unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, &name()) } {
+        Ok(m) => unsafe {
+            let _ = CloseHandle(m);
+            true
+        },
+        // It is there, but belongs to a copy with more rights than ours.
+        Err(e) => e.code() == ERROR_ACCESS_DENIED.to_hresult(),
+    }
 }
 /// `true` when this is the only instance using this data folder.
 pub fn alone() -> bool {
@@ -93,8 +100,22 @@ pub fn alone() -> bool {
 }
 /// Wait for a process to end, but not for longer than that.
 pub fn ended(pid: u32, time: Duration) -> bool {
+    let until = Instant::now() + time;
     unsafe {
-        let Ok(p) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else { return true };
+        let p = loop {
+            match OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+                Ok(p) => break p,
+                // One with more rights than ours lets nobody wait for it, but can be seen to be there.
+                Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() && running() => {
+                    if Instant::now() >= until {
+                        return false;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(_) => return true,
+            }
+        };
+        let time = until.saturating_duration_since(Instant::now());
         let gone = WaitForSingleObject(p, time.as_millis() as u32) == WAIT_OBJECT_0;
         let _ = CloseHandle(p);
         gone

@@ -2,6 +2,7 @@
 //!
 //! The shape is five numbers in one property set. Springs run on those numbers inside the
 //! compositor, and everything else is an expression of them, so no part can lag behind another.
+use crate::effect::Effect;
 use crate::gfx::{Gfx, Layer};
 use smooth_motion::{Animated, Spring};
 use smooth_shapes::color::{Color, Palette, BEVEL};
@@ -11,6 +12,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Foundation::{IReference, PropertyValue, TimeSpan};
+use windows::Graphics::Effects::IGraphicsEffectSource;
 use windows::UI::Composition::*;
 use windows_numerics::{Vector2, Vector3};
 
@@ -51,6 +53,8 @@ fn gradient(c: &Compositor, stops: &[(f32, Color)], diagonal: bool, from: Option
 pub enum Backdrop {
     /// A blurred picture of what is behind, set with `Glass::lens`.
     Clear,
+    /// What Windows blurs behind the window, as it moves (`Gfx::frost`).
+    Frost,
     Solid,
 }
 
@@ -126,10 +130,19 @@ pub struct Glass {
     edge: RefCell<Vec<(Layer, CompositionNineGridBrush)>>,
     /// The blurred picture behind, and the one before it while they change places.
     lenses: RefCell<Vec<SpriteVisual>>,
-    /// What is behind it as it moves, with the edge already bent. Covers everything below while there is such a picture.
+    /// What the edge bends, as it moves (`ring`). While there are such pictures the painted edge is out of sight.
     moving: SpriteVisual,
     /// The edge is out of sight, because the moving picture is over it and has one of its own.
     covered: Cell<bool>,
+    /// When the last of the moving pictures is out of sight. They take up memory for as long as anybody holds them.
+    unringed: Cell<Option<Instant>>,
+    /// Whoever makes them may be done with them earlier than the eye.
+    source: RefCell<Option<IUnknown>>,
+    /// The ones before them, below them until those are quite there, and until when.
+    parting: RefCell<Option<(SpriteVisual, Option<IUnknown>, Instant)>>,
+    /// How low the glass was that the moving pictures and the painted edge have a middle for, where they do, and whether that is left out
+    /// because it has grown.
+    middles: [Cell<Option<(f32, bool)>>; 2],
     /// Light caught by the rounded inner edge.
     bevel: ShapeVisual,
     rim: ShapeVisual,
@@ -145,10 +158,22 @@ pub struct Glass {
     fade_until: Cell<Option<Instant>>,
     /// The colours it has now.
     worn: Cell<Option<Palette>>,
+    /// How it was made last.
+    made: Cell<Option<Backdrop>>,
+    /// Windows blurs what is behind it: dark or light, and `Gfx::refused`.
+    frosted: Cell<Option<(bool, u8)>>,
+    /// The same as it was before it turned light or dark, going out of sight above the new one, and until when.
+    fading: RefCell<Option<(SpriteVisual, Instant)>>,
+    /// Blurs what other glass of the same window shows underneath.
+    below: RefCell<Option<SpriteVisual>>,
+    /// It lies on that altogether.
+    lies: Cell<bool>,
 }
 
 /// How many pixels what lies under the edge stays inside the outline: past the soft ones, also on a corner.
 const UNDER: f32 = 1.5;
+/// How long the pictures of an edge take to go once there are others over them. Where those let something through they are still seen.
+const PARTING: Duration = Duration::from_millis(90);
 const NAMES: [&HSTRING; 5] = [h!("px"), h!("py"), h!("w"), h!("h"), h!("r")];
 
 impl Glass {
@@ -231,6 +256,10 @@ impl Glass {
             lenses: RefCell::new(vec![]),
             moving,
             covered: Cell::new(false),
+            unringed: Cell::new(None),
+            source: RefCell::new(None),
+            parting: RefCell::new(None),
+            middles: Default::default(),
             bevel,
             rim,
             content,
@@ -242,9 +271,53 @@ impl Glass {
             lifted: Cell::new(Animated::new(0.0)),
             fade_until: Cell::new(None),
             worn: Cell::new(None),
+            made: Cell::new(None),
+            frosted: Cell::new(None),
+            fading: RefCell::new(None),
+            below: RefCell::new(None),
+            lies: Cell::new(false),
         })
     }
 
+    /// For glass that may lie on other glass of ours (`lies`). Windows only blurs what is behind the window, and that would cover the
+    /// glass underneath as if it were not there. Call it before `style`.
+    pub fn over(&self) -> Result<()> {
+        let v = self.gfx.compositor.CreateSpriteVisual()?;
+        v.StartAnimation(h!("Offset"), &self.expr(h!("Vector3(g.px - g.w * g.ax, g.py - g.h * g.ay, 0)"))?)?;
+        v.StartAnimation(h!("Size"), &self.expr(h!("Vector2(g.w, g.h)"))?)?;
+        v.SetIsVisible(false)?;
+        self.backdrop.Parent()?.Children()?.InsertAbove(&v, &self.backdrop)?;
+        self.below.replace(Some(v));
+        Ok(())
+    }
+    /// Whether all of it lies on other glass now. Then it shows that, blurred, and otherwise what is behind the window, never both:
+    /// the one below would only be blurred for nothing.
+    pub fn lies(&self, on: bool) -> Result<()> {
+        self.lies.set(on);
+        self.either()
+    }
+    fn either(&self) -> Result<()> {
+        let below = self.below.borrow();
+        let on = below.as_ref().is_some_and(|v| self.lies.get() && self.frosted.get().is_some() && v.Brush().is_ok());
+        if let Some(v) = &*below {
+            v.SetIsVisible(on)?;
+        }
+        self.backdrop.SetIsVisible(!on)
+    }
+    /// What Windows blurs is not put together twice for longer than need be.
+    fn let_go(&self) -> Result<()> {
+        match self.fading.take() {
+            Some((v, _)) => v.Parent()?.Children()?.Remove(&v),
+            None => Ok(()),
+        }
+    }
+    /// The moving pictures before the last ones.
+    fn part(&self) -> Result<()> {
+        match self.parting.take() {
+            Some((v, ..)) => v.Parent()?.Children()?.Remove(&v),
+            None => Ok(()),
+        }
+    }
     /// A formula in which `g` is the shape.
     fn expr(&self, e: &HSTRING) -> Result<ExpressionAnimation> {
         let x = self.gfx.compositor.CreateExpressionAnimationWithExpression(e)?;
@@ -259,13 +332,52 @@ impl Glass {
     pub fn restyle(&self, s: &GlassStyle, p: &Palette, time: Duration) -> Result<()> {
         let was = self.worn.replace(Some(*p)).filter(|_| !time.is_zero());
         let c = &self.gfx.compositor;
-        self.backdrop.SetBrush(&c.CreateColorBrushWithColor(ui_color(p.solid))?)?;
-        if s.backdrop == Backdrop::Solid {
+        // One that is right stays: the shade around the letters changes in many small steps.
+        let frosted = (s.backdrop == Backdrop::Frost).then(|| (p.dark, self.gfx.refused()));
+        let before = self.frosted.get();
+        if frosted.is_none() {
+            self.part()?;
+        }
+        if frosted.is_none() || before != frosted {
+            self.let_go()?;
+            // On other glass of ours it shows that, and not what Windows blurs.
+            if before.is_some() && frosted.is_some() && !time.is_zero() && !self.lies.get() {
+                let v = c.CreateSpriteVisual()?;
+                v.SetBrush(&self.backdrop.Brush()?)?;
+                v.StartAnimation(h!("Offset"), &self.expr(h!("Vector3(g.px - g.w * g.ax, g.py - g.h * g.ay, 0)"))?)?;
+                v.StartAnimation(h!("Size"), &self.expr(h!("Vector2(g.w, g.h)"))?)?;
+                self.backdrop.Parent()?.Children()?.InsertAbove(&v, &self.backdrop)?;
+                fade(&v, Some(1.0), 0.0, time, Duration::ZERO)?;
+                self.fading.replace(Some((v, Instant::now() + time)));
+            }
+            let frost = frosted.and_then(|(dark, _)| self.gfx.frost(dark).ok());
+            self.frosted.set(frost.is_some().then(|| (p.dark, self.gfx.refused())));
+            self.backdrop.SetBrush(&match frost {
+                Some(b) => b,
+                // Never glass with nothing in it.
+                None => c.CreateColorBrushWithColor(ui_color(p.solid))?.cast()?,
+            })?;
+        }
+        if let Some(v) = &*self.below.borrow() {
+            let on = s.backdrop == Backdrop::Frost;
+            if on && v.Brush().is_err() {
+                let below = CompositionEffectSourceParameter::Create(h!("below"))?;
+                let brush = c.CreateEffectFactory(&Effect::blur(below.cast::<IGraphicsEffectSource>()?, s.shadow_reach * 0.6))?.CreateBrush()?;
+                brush.SetSourceParameter(h!("below"), &c.CreateBackdropBrush()?)?;
+                v.SetBrush(&brush)?;
+            }
+        }
+        self.either()?;
+        if s.backdrop != Backdrop::Clear {
             self.backdrop.SetOpacity(1.0)?;
             self.props.InsertScalar(h!("i"), 0.0)?;
+        }
+        // An edge that was painted for this kind of glass stays, also when its colours change: a new one takes its place.
+        if self.made.replace(Some(s.backdrop)) != Some(s.backdrop) && s.backdrop != Backdrop::Clear {
             for v in self.lenses.borrow_mut().drain(..) {
                 v.Parent()?.Children()?.Remove(&v)?;
             }
+            self.middles[1].set(None);
             for (l, _) in self.edge.borrow_mut().drain(..) {
                 l.visual.Parent()?.Children()?.Remove(&l.visual)?;
             }
@@ -348,17 +460,52 @@ impl Glass {
         // Nothing of the plain colour is to be seen any more, not even where the outline is soft.
         self.backdrop.SetOpacity(0.0)
     }
-    /// Show a picture of what is behind it that somebody keeps up to date, or no longer. `at` is where it lies on the screen.
-    pub fn moving(&self, picture: Option<(&CompositionSurfaceBrush, Rect)>, time: Duration) -> Result<()> {
-        if let Some((b, at)) = picture {
+    /// Pictures of what the edge bends that somebody keeps up to date, or no longer. They take the shape of the glass, whatever that
+    /// is just now, so they go along with it from the start and never lag behind it. They reach `over` pixels beyond the outline, and
+    /// `keep` pixels in from there nothing is stretched. `source`: what has to stay for as long as they are seen.
+    /// Where there are such pictures already, the new ones come in over them just as `restyle` turns the middle light or dark. Both in
+    /// one go, or the middle would be seen as a stripe while the edge is still on its way.
+    pub fn ring(&self, picture: Option<(&CompositionSurfaceBrush, f32, f32, bool, &IUnknown)>, time: Duration) -> Result<()> {
+        if let Some((b, over, keep, whole, source)) = picture {
             let v = &self.moving;
-            v.SetBrush(b)?;
-            v.SetSize(Vector2 { X: at.w, Y: at.h })?;
-            let x = self.gfx.compositor.CreateExpressionAnimationWithExpression(&HSTRING::from(format!("Vector3({}, {} - root.Offset.Y, 0)", at.x, at.y)))?;
-            x.SetReferenceParameter(h!("root"), &self.root)?;
-            v.StartAnimation(h!("Offset"), &x)?;
+            self.part()?;
+            let before = v.Brush().ok().filter(|_| self.covered.get() && !time.is_zero());
+            let again = before.is_some();
+            if let Some(before) = before {
+                if !whole {
+                    // A low piece has grown. What was in its middle would be stretched all over the glass.
+                    before.cast::<CompositionNineGridBrush>()?.SetIsCenterHollow(true)?;
+                }
+                let old = self.gfx.compositor.CreateSpriteVisual()?;
+                old.SetBrush(&before)?;
+                old.StartAnimation(h!("Offset"), &self.expr(&HSTRING::from(format!("Vector3(g.px - g.w * g.ax - {over}, g.py - g.h * g.ay - {over}, 0)")))?)?;
+                old.StartAnimation(h!("Size"), &self.expr(&HSTRING::from(format!("Vector2(g.w + {0}, g.h + {0})", over * 2.0)))?)?;
+                v.Parent()?.Children()?.InsertBelow(&old, v)?;
+                fade(&old, Some(1.0), 0.0, PARTING, time)?;
+                self.parting.replace(Some((old, self.source.take(), Instant::now() + time + PARTING)));
+            }
+            let nine = self.gfx.compositor.CreateNineGridBrush()?;
+            nine.SetSource(b)?;
+            // Where there is nothing in the middle, nothing needs to be laid over what Windows has blurred.
+            nine.SetIsCenterHollow(!whole)?;
+            self.nine(&nine, over + keep, 1.0, over)?;
+            v.SetBrush(&nine)?;
+            v.StartAnimation(h!("Offset"), &self.expr(&HSTRING::from(format!("Vector3(g.px - g.w * g.ax - {over}, g.py - g.h * g.ay - {over}, 0)")))?)?;
+            v.StartAnimation(h!("Size"), &self.expr(&HSTRING::from(format!("Vector2(g.w + {0}, g.h + {0})", over * 2.0)))?)?;
+            self.source.replace(Some(source.clone()));
+            self.middles[0].set(whole.then_some((keep * 2.0 + 2.0, false)));
+            self.fill()?;
+            if again {
+                return fade(v, Some(0.0), 1.0, time, Duration::ZERO);
+            }
         }
         let on = picture.is_some();
+        if let Some((v, _, until)) = self.parting.borrow_mut().as_mut().filter(|_| !on) {
+            // The ones before those must not come to light again.
+            fade(v, None, 0.0, time, Duration::ZERO)?;
+            *until = (*until).min(Instant::now() + time);
+        }
+        self.unringed.set((!on).then(|| Instant::now() + time));
         if self.covered.replace(on) != on {
             if let Some((l, _)) = self.edge.borrow().last() {
                 if on {
@@ -370,6 +517,19 @@ impl Glass {
             }
         }
         fade(&self.moving, None, on as u8 as f32, time, Duration::ZERO)
+    }
+    /// Leave `keep` points of a picture from each side as they are, each as large as `k` pixels. `over`: how far it goes on around the
+    /// glass.
+    fn nine(&self, nine: &CompositionNineGridBrush, keep: f32, k: f32, over: f32) -> Result<()> {
+        nine.SetInsets(keep)?;
+        nine.SetInsetScales(k)?;
+        // Two corners need room beside each other also while it shrinks.
+        let fits = self.expr(&HSTRING::from(format!("{k} * Clamp((Min(g.w, g.h) + {}) / {}, 0.01, 1)", over * 2.0, (2.0 * keep * k).max(1.0))))?;
+        for n in [h!("LeftInsetScale"), h!("TopInsetScale"), h!("RightInsetScale"), h!("BottomInsetScale")] {
+            // Without it the corners only lie over each other for a moment.
+            let _ = nine.StartAnimation(n, &fits);
+        }
+        Ok(())
     }
     /// Show what the edge does to the picture behind. It takes the shape of the glass, whatever that is just now, so a
     /// picture for the shape of a moment ago still fits while the glass opens. Its corners and sides stay as wide as they are:
@@ -388,20 +548,20 @@ impl Glass {
         let (l, nine) = all.remove(0);
         l.paint(w as f32, h as f32, 1.0, |p| p.raw(w, h, px))?;
         l.stretch()?;
-        nine.SetSource(l.brush())?;
-        nine.SetInsets(keep)?;
-        nine.SetInsetScales(k)?;
-        // Two corners need room beside each other also while it shrinks.
-        let fits = self.expr(&HSTRING::from(format!("{k} * Clamp(Min(g.w, g.h) / {}, 0.01, 1)", (2.0 * keep * k).max(1.0))))?;
-        for n in [h!("LeftInsetScale"), h!("TopInsetScale"), h!("RightInsetScale"), h!("BottomInsetScale")] {
-            // Without it the corners only lie over each other for a moment.
-            let _ = nine.StartAnimation(n, &fits);
+        // Only the edge of a low piece has a middle. What such a one had there must not be stretched all over glass that has grown.
+        let hollow = px.get((h / 2 * w + w / 2) as usize * 4 + 3).is_none_or(|a| *a == 0);
+        nine.SetIsCenterHollow(hollow)?;
+        if let Some((_, old)) = all.last().filter(|_| hollow) {
+            old.SetIsCenterHollow(true)?;
         }
+        nine.SetSource(l.brush())?;
+        self.nine(&nine, keep, k, 0.0)?;
         l.visual.SetBrush(&nine)?;
         l.visual.StartAnimation(h!("Size"), &self.expr(h!("Vector2(g.w, g.h)"))?)?;
         kids.Remove(&l.visual)?;
         kids.InsertBelow(&l.visual, &self.moving)?;
-        self.props.InsertScalar(h!("i"), UNDER)?;
+        // What Windows blurs shows through the edge, which is then nothing but light.
+        self.props.InsertScalar(h!("i"), if self.frosted.get().is_some() { 0.0 } else { UNDER })?;
         let covered = self.covered.get();
         let time = if first || covered { Duration::ZERO } else { time };
         fade(&l.visual, Some(0.0), !covered as u8 as f32, time, Duration::ZERO)?;
@@ -413,6 +573,23 @@ impl Glass {
             }
         }
         all.push((l, nine));
+        drop(all);
+        self.middles[1].set((!hollow).then_some((w.min(h) as f32 * k, false)));
+        self.fill()
+    }
+    /// Only low glass has pictures with a middle. As soon as it begins to grow that is left out, or it would be stretched all over it until
+    /// there are new ones; and it is back if nothing comes of that.
+    fn fill(&self) -> Result<()> {
+        let [_, _, w, h, _] = std::array::from_fn(|i| self.values.borrow()[i].target());
+        for (i, m) in self.middles.iter().enumerate() {
+            let Some((low, out)) = m.get() else { continue };
+            let grown = w.min(h) > low * 1.3;
+            if grown != out {
+                let brush = if i == 0 { self.moving.Brush()?.cast()? } else { self.edge.borrow().last().map(|e| e.1.clone()).ok_or_else(Error::empty)? };
+                brush.cast::<CompositionNineGridBrush>()?.SetIsCenterHollow(grown)?;
+                m.set(Some((low, grown)));
+            }
+        }
         Ok(())
     }
 
@@ -445,7 +622,8 @@ impl Glass {
             }
             drive(&self.gfx.compositor, &self.props, NAMES[i], a, target[i], spring, now)?;
         }
-        Ok(())
+        drop(vals);
+        self.fill()
     }
     /// Push the width and the height, in parts of where they are heading for each second. Only the outline gives: what is
     /// behind the glass and what stands on it stay as they are.
@@ -524,6 +702,10 @@ impl Glass {
             a.target()
         }
     }
+    /// How far it has risen, or will have in a moment.
+    pub fn risen(&self) -> f32 {
+        self.lifted.get().target()
+    }
     pub fn rising(&self, now: Instant) -> bool {
         !self.lifted.get().left(now, 0.3).is_zero()
     }
@@ -559,11 +741,28 @@ impl Glass {
     pub fn leaving(&self) -> bool {
         self.fade_until.get().is_some()
     }
-    /// Finish a `pop_out`. Returns when to call again.
+    /// Finish what takes its time, a `pop_out` for one. Returns when to call again.
     pub fn tick(&self, now: Instant) -> Result<Option<Instant>> {
+        let mut turned = self.fading.borrow().as_ref().map(|f| f.1);
+        if turned.is_some_and(|t| now >= t) {
+            self.let_go()?;
+            turned = None;
+        }
+        if self.unringed.get().is_some_and(|t| now >= t) {
+            self.unringed.set(None);
+            self.moving.SetBrush(None)?;
+            self.middles[0].set(None);
+            self.source.replace(None);
+        }
+        let mut parted = self.parting.borrow().as_ref().map(|p| p.2);
+        if parted.is_some_and(|t| now >= t) {
+            self.part()?;
+            parted = None;
+        }
+        let turned = turned.into_iter().chain(self.unringed.get()).chain(parted).min();
         match self.fade_until.get() {
-            Some(t) if now >= t => self.hide().map(|_| None),
-            other => Ok(other),
+            Some(t) if now >= t => self.hide().map(|_| turned),
+            other => Ok(other.into_iter().chain(turned).min()),
         }
     }
 }

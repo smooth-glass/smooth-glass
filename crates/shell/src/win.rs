@@ -312,6 +312,7 @@ pub fn host() -> Result<isize> {
         let _ = RegisterShellHookWindow(h);
         let _ = RegisterPowerSettingNotification(h.into(), &windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
         let _ = WTSRegisterSessionNotification(h, NOTIFY_FOR_THIS_SESSION);
+        let _ = SetPropW(h, BUILD, Some(HANDLE(build() as _)));
         // Another instance may run without our rights, or with more.
         let _ = ChangeWindowMessageFilterEx(h, call_message(), MSGFLT_ALLOW, None);
         smooth_platform::clipboard::watch(id(h));
@@ -336,6 +337,8 @@ pub fn pair(x: i32, y: i32, w: i32, h: i32) -> Result<(isize, isize)> {
             let _ = SetPropW(h, w!("NonRudeHWND"), Some(HANDLE(1 as _)));
             let on = BOOL(1);
             use windows::Win32::Graphics::Dwm::*;
+            // The glass shows what Windows blurs behind the window.
+            let _ = DwmSetWindowAttribute(h, DWMWA_USE_HOSTBACKDROPBRUSH, &on as *const _ as _, 4);
             // Neither shows up in Win+Tab, and "show desktop" leaves them alone.
             let _ = DwmSetWindowAttribute(h, DWMWA_EXCLUDED_FROM_PEEK, &on as *const _ as _, 4);
         }
@@ -501,6 +504,56 @@ pub fn cancel_ime(h: isize) {
     }
 }
 
+/// Tells one build of the program from another, by what the file says about its own parts. Not by where it lies: whoever tries a new
+/// version often puts it in the place of the one that is running.
+fn build() -> usize {
+    use windows::Win32::System::Diagnostics::Debug::{IMAGE_NT_HEADERS64, IMAGE_SECTION_HEADER};
+    use windows::Win32::System::SystemServices::IMAGE_DOS_HEADER;
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut add = |v: u32| h = (h ^ v as u64).wrapping_mul(0x100_0000_01b3);
+    env!("CARGO_PKG_VERSION").bytes().for_each(|b| add(b as u32));
+    unsafe {
+        let Ok(at) = GetModuleHandleW(None) else { return 1 };
+        let at = at.0 as *const u8;
+        // A file need not keep to what its parts would like to be aligned to.
+        let nt = at.add((at as *const IMAGE_DOS_HEADER).read_unaligned().e_lfanew as usize);
+        let IMAGE_NT_HEADERS64 { FileHeader: file, OptionalHeader: more, .. } = (nt as *const IMAGE_NT_HEADERS64).read_unaligned();
+        [file.TimeDateStamp, more.CheckSum, more.SizeOfImage, more.AddressOfEntryPoint].into_iter().for_each(&mut add);
+        let first = nt.add(std::mem::offset_of!(IMAGE_NT_HEADERS64, OptionalHeader) + file.SizeOfOptionalHeader as usize) as *const IMAGE_SECTION_HEADER;
+        for i in 0..file.NumberOfSections as usize {
+            let s = first.add(i).read_unaligned();
+            [s.Misc.VirtualSize, s.SizeOfRawData].into_iter().for_each(&mut add);
+        }
+    }
+    h as usize | 1
+}
+const BUILD: PCWSTR = w!("SmoothGlassBuild");
+/// Whether the instance that is running is another build than this one. Those before 0.2.0 do not say what they are.
+pub fn other() -> bool {
+    let is = || unsafe { FindWindowW(HOST, &home()).ok().map(|h| GetPropW(h, BUILD).0 as usize) };
+    match is() {
+        // It may have come up only this moment.
+        Some(0) => {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            is().is_some_and(|b| b != build())
+        }
+        Some(b) => b != build(),
+        None => false,
+    }
+}
+#[cfg(test)]
+pub fn pass_for_another(host: isize) {
+    let _ = unsafe { RemovePropW(hwnd(host), BUILD) };
+}
+#[cfg(test)]
+pub fn pump() {
+    unsafe {
+        let mut m = MSG::default();
+        while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+            DispatchMessageW(&m);
+        }
+    }
+}
 /// Whether an instance is running and has come far enough to be spoken to.
 pub fn there() -> bool {
     unsafe { FindWindowW(HOST, &home()).is_ok() }

@@ -1,10 +1,13 @@
 //! Devices shared by the whole process, and surfaces to paint on.
+use crate::effect::Effect;
 use crate::painter::{Painter, Shared};
+use smooth_shapes::optics::{self, FROST};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use windows::core::*;
 use windows::Foundation::Size;
 use windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
+use windows::Graphics::Effects::IGraphicsEffectSource;
 use windows::Win32::Foundation::{HMODULE, POINT};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -25,6 +28,10 @@ pub struct Gfx {
     pub shared: Rc<Shared>,
     /// Bumped when the graphics device is replaced; every surface must be painted again.
     generation: Cell<u64>,
+    /// What Windows blurs behind our windows, in livelier colours: for light glass and for dark.
+    frost: RefCell<[Option<CompositionEffectFactory>; 2]>,
+    /// How much of that Windows would not do: 1, only the colours, not their tone. 2, nothing.
+    refused: Cell<u8>,
 }
 
 /// Painting happens on the processor: a page is a few milliseconds of work, once, and every
@@ -54,7 +61,17 @@ impl Gfx {
             let d3d = d3d_device()?;
             let device = factory.CreateDevice(&d3d.cast::<IDXGIDevice>()?)?;
             let surfaces = compositor.cast::<ICompositorInterop>()?.CreateGraphicsDevice(&device)?;
-            Ok(Rc::new(Gfx { compositor, shared: Rc::new(Shared::new(&factory)?), factory, device: RefCell::new(device), d3d: RefCell::new(d3d), surfaces, generation: Cell::new(1) }))
+            Ok(Rc::new(Gfx {
+                compositor,
+                shared: Rc::new(Shared::new(&factory)?),
+                factory,
+                device: RefCell::new(device),
+                d3d: RefCell::new(d3d),
+                surfaces,
+                generation: Cell::new(1),
+                frost: Default::default(),
+                refused: Cell::new(0),
+            }))
         }
     }
     /// Only what is needed to measure text.
@@ -92,6 +109,56 @@ impl Gfx {
                 d.Trim();
             }
         }
+    }
+    /// What is behind the window, blurred by Windows itself with every frame it draws. Nobody has to take pictures for that, and
+    /// how far it is blurred is not for us to say. Our window needs `DWMWA_USE_HOSTBACKDROPBRUSH`.
+    pub fn frost(&self, dark: bool) -> Result<CompositionBrush> {
+        let c = &self.compositor;
+        let make = |plain: bool| -> Result<CompositionEffectFactory> {
+            let behind = CompositionEffectSourceParameter::Create(h!("behind"))?;
+            let (vivid, tone) = FROST[dark as usize];
+            let lively = Effect::saturation(behind.cast::<IGraphicsEffectSource>()?, vivid);
+            c.CreateEffectFactory(&if plain { lively } else { Effect::tone(lively.cast()?, tone) })
+        };
+        loop {
+            let level = self.refused.get();
+            if level > 1 {
+                return Err(Error::empty());
+            }
+            let mut made = self.frost.borrow_mut();
+            let slot = &mut made[dark as usize];
+            let b = match slot {
+                Some(f) => f.CreateBrush(),
+                None => make(level == 1).and_then(|f| slot.insert(f).CreateBrush()),
+            };
+            let b = b.and_then(|b| {
+                b.SetSourceParameter(h!("behind"), &c.CreateHostBackdropBrush()?)?;
+                b.cast()
+            });
+            if b.is_ok() {
+                return b;
+            }
+            // Light and dark glass are to be of one kind.
+            *made = Default::default();
+            self.refuse();
+        }
+    }
+    /// Windows gets an effect ready in its own time, and glass with one that has failed is simply not there. So this has to be
+    /// asked from time to time: how much of `frost` it would not do so far. Glass made before that number grew is to be made anew,
+    /// and from 2 on there is none.
+    pub fn refused(&self) -> u8 {
+        let bad = |f: &CompositionEffectFactory| f.LoadStatus().is_ok_and(|s| matches!(s, CompositionEffectFactoryLoadStatus::EffectTooComplex | CompositionEffectFactoryLoadStatus::Other));
+        let mut made = self.frost.borrow_mut();
+        if made.iter().flatten().any(bad) {
+            *made = Default::default();
+            self.refuse();
+        }
+        self.refused.get()
+    }
+    fn refuse(&self) {
+        self.refused.set(self.refused.get() + 1);
+        // The edge has to look like the middle.
+        optics::untoned();
     }
     pub fn layer(self: &Rc<Self>) -> Result<Layer> {
         Ok(Layer {

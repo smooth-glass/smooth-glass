@@ -15,7 +15,7 @@ Las imágenes las dibuja el propio programa, con datos inventados. La interfaz d
 
 Sustituye la barra de tareas, el menú Inicio, Alt+Tab y los ajustes rápidos. Es un único programa nativo, escrito en Rust.
 
-> **Estado: 0.1, beta.** Puede tener fallos. `smooth-glass.exe --try` lo abre junto a la barra de Windows sin cambiar nada: empieza por ahí.
+> **Estado: 0.2, beta.** Puede tener fallos. `smooth-glass.exe --try` lo abre junto a la barra de Windows sin cambiar nada: empieza por ahí.
 
 ## Qué cambia respecto a Smooth
 
@@ -25,7 +25,7 @@ Las animaciones son recreaciones dibujadas para esta página, con datos inventad
 
   ![Un rayo de luz entra en el cristal; el rojo, el verde y el azul se curvan cada uno a su manera](docs/images/bend.gif)
 
-- **Sin gris.** El cristal es transparente y toma los colores de la pantalla. El difuminado y el tinte se regulan en *Ajustes → Apariencia*.
+- **Sin gris.** El cristal es transparente y toma los colores de la pantalla. El tinte se regula en *Ajustes → Apariencia*.
 
   ![Una ventana clara pasa por detrás de la barra; el cristal se aclara y su texto se oscurece](docs/images/clear.gif)
 
@@ -33,10 +33,11 @@ Las animaciones son recreaciones dibujadas para esta página, con datos inventad
 
   ![Se arrastra el deslizador del difuminado y su mando se vuelve una gota de cristal transparente](docs/images/drops.gif)
 
-- **Fondo en tiempo real** y **cristal alrededor de las ventanas**, los dos en pruebas y apagados de serie.
+- **Fondo en tiempo real**: Windows difumina lo que hay detrás y el borde lo curva, todo en directo.
 
   ![Una ventana se mueve detrás de los ajustes rápidos y se ve a través del cristal](docs/images/live.gif)
 
+- **Cristal alrededor de las ventanas**, en pruebas y apagado de serie.
 - **La barra se aparta** con un botón y flota sobre las ventanas maximizadas.
 
   ![Un clic en el botón de la esquina aparta la barra y otro la devuelve](docs/images/aside.gif)
@@ -51,7 +52,7 @@ Las animaciones son recreaciones dibujadas para esta página, con datos inventad
 - **El archivo no está firmado.** Windows puede avisar al abrirlo y algún antivirus puede desconfiar. Cada versión lleva un `SHA256SUMS.txt` para
   comprobarlo, y la compila GitHub a partir de este código.
 - **No lo abras a la vez que Smooth.** Se pueden tener los dos instalados, pero ambos sustituyen la misma barra.
-- **Gasta más que Smooth**, en memoria y en gráfica. Esta versión aún no se ha medido.
+- **Gasta más que Smooth**, en memoria y en gráfica, por el borde. Esta versión aún no se ha comparado con él.
 - Si algo va mal, `smooth-glass.exe --restore` devuelve la barra de Windows.
 
 Los ajustes se guardan en `%LOCALAPPDATA%\Smooth Glass`. El resto de la documentación está [en inglés](README.md).

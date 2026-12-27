@@ -83,6 +83,9 @@ pub enum Tick {
     Clean,
     Save,
     Restyle,
+    Frost,
+    /// Glass that moves may do so again.
+    Rested,
     Display,
     Trim,
     /// The second click of a double click on a tray icon did not come.
@@ -178,6 +181,11 @@ pub struct App {
     lister: wins::Lister,
     /// The desktop as it is, for the glass to show.
     sharp: HashMap<isize, Arc<Pixels>>,
+    /// How much of the blur Windows would not do, when it was last asked.
+    refused: u8,
+    /// How often the desktop was too slow, and whether the glass is plain because of that.
+    rests: u32,
+    plain: bool,
     /// How full each limit was at the last look: account, limit, length.
     used_up: HashMap<(String, String, i64), f32>,
     /// When T3 Code last wrote something.
@@ -306,6 +314,9 @@ impl App {
             unsaved: Unsaved::default(),
             lister: wins::Lister::default(),
             sharp: HashMap::new(),
+            refused: 0,
+            rests: 0,
+            plain: false,
             used_up: HashMap::new(),
             agents_at: None,
             hover: None,
@@ -362,6 +373,9 @@ impl App {
         a.take_over();
         // Everything else arrives while the bar is already there.
         wins::watch(a.link.post(Msg::Windows));
+        if !run.hands_off {
+            crate::fuse::start(&a.link, run.trial);
+        }
         os::privacy::watch(a.link.post(Msg::InUse));
         os::apps::watch(a.link.post(|()| Msg::AppsChanged));
         a.refresh_apps();
@@ -457,18 +471,27 @@ impl App {
             let dirty = std::mem::take(&mut self.dirty);
             self.refresh(dirty);
         }
+        crate::fuse::open(self.shown.panel.is_some());
         let now = Instant::now();
         let mut next = None::<Instant>;
+        if self.screens.iter().any(|s| s.frost()) && self.gfx.refused() != std::mem::replace(&mut self.refused, self.gfx.refused()) {
+            crate::pace::note(
+                "glass.log",
+                if self.refused > 1 { "Windows cannot blur what is behind the glass, so it shows still pictures instead" } else { "Windows cannot tone what is behind the glass" },
+            );
+            self.restyle();
+            self.refresh(topic::ALL);
+        }
+        let rests = self.waiting(Tick::Rested);
         for s in &mut self.screens {
-            // First of all, for glass that loses its moving pictures needs still ones in the same breath.
-            let live = self.st.cfg.look.live && !self.run.hands_off;
-            let mut f = s.follow(&self.link, live, now);
+            let live = !self.run.hands_off && !rests && self.visible;
+            s.follow(&self.link, live);
             let mut t = s.tick(now);
             if s.recolour(&self.st, self.motion) {
                 t = s.tick(now);
-                f = s.follow(&self.link, live, now);
+                s.follow(&self.link, live);
             }
-            for t in [t, f].into_iter().flatten() {
+            if let Some(t) = t {
                 next = Some(next.map_or(t, |n| n.min(t)));
             }
             for a in s.asks.drain(..) {
@@ -756,6 +779,9 @@ impl App {
             Tick::Clean => crate::update::clean(),
             Tick::Save => self.save(),
             Tick::Restyle => self.restyle(),
+            // Looked at whenever anything has happened.
+            Tick::Frost => {}
+            Tick::Rested => self.frame(),
             Tick::Display => self.rebuild(),
             Tick::Trim => {
                 if self.shown.panel.is_none() {
@@ -827,7 +853,10 @@ impl App {
                 }
                 self.after(Tick::Display, 400);
             }
-            Ev::Display => self.after(Tick::Display, 400),
+            Ev::Display => {
+                crate::fuse::other_screens();
+                self.after(Tick::Display, 400);
+            }
             Ev::Resumed => {
                 self.after(Tick::Display, 800);
                 self.after(Tick::Minute, 0);
@@ -841,6 +870,8 @@ impl App {
             Ev::Visible(on) => {
                 self.screen_time();
                 self.visible = on;
+                crate::fuse::visible(on);
+                self.frame();
                 self.dirty |= topic::CLOCK;
             }
             Ev::Power => {
@@ -868,7 +899,11 @@ impl App {
                 self.screen_time();
                 self.save();
             }
-            Ev::Call(Call::Quit) => self.quit(),
+            // Another version may want to take over.
+            Ev::Call(Call::Quit) => {
+                self.keep_timer();
+                self.quit();
+            }
             Ev::Call(Call::Show) => self.open(What::Settings(Page::General), None, None),
             Ev::Drop(h, files, text) => self.dropped(h, files, text),
             Ev::Drag(h, at) => self.dragged(h, at),
@@ -1041,6 +1076,7 @@ impl App {
             Msg::Tray(e) => self.tray(e),
             Msg::Windows(wins::Change::List) => {
                 self.stir();
+                self.frame.iter().for_each(|f| f.windows());
                 self.after(Tick::Windows, 40);
             }
             Msg::Windows(wins::Change::Foreground) => {
@@ -1051,7 +1087,9 @@ impl App {
                 }
             }
             Msg::Windows(wins::Change::Moved) => {
+                crate::fuse::stir();
                 self.screens.iter().for_each(|s| s.moved());
+                self.frame.iter().for_each(|f| f.windows());
                 self.after(Tick::Look, 20);
             }
             Msg::Windows(wins::Change::Bubble(h)) => {
@@ -1219,17 +1257,23 @@ impl App {
                     }
                 }
             }
-            Msg::Live(monitor, part, state) => {
+            Msg::Live(monitor, slot, state) => {
                 if let Some(s) = self.screens.iter_mut().find(|s| s.m.id == monitor) {
-                    s.live(part, state);
+                    s.live(slot, state);
                 }
             }
-            Msg::Sampled(monitor, part, seen) => {
+            Msg::Changed(monitor, bar, panel) => {
                 if let Some(s) = self.screens.iter_mut().find(|s| s.m.id == monitor) {
-                    s.sampled(part, seen);
+                    s.changed(bar, panel);
+                }
+            }
+            Msg::Glimpse(monitor, slot, at, p) => {
+                if let Some(s) = self.screens.iter_mut().find(|s| s.m.id == monitor) {
+                    s.glimpsed(slot, at, p);
                 }
             }
             Msg::CardLost => self.card_lost(),
+            Msg::Strained(ours) => self.strained(ours),
             Msg::Softened(monitor, new) => {
                 if let Some(s) = self.screens.iter_mut().find(|s| s.m.id == monitor) {
                     s.softened(new);
@@ -1290,7 +1334,7 @@ impl App {
             },
             reduced: !sys.animations,
         };
-        self.st.pal = Palette::new(dark, accent, cfg.look.shade);
+        self.st.pal = Palette { cut: cfg.look.edge.cut(), ..Palette::new(dark, accent, cfg.look.shade) };
         self.st.tone = accent;
         self.frame();
         crate::diag::set(self.st.cfg.general.diagnose && !self.run.hands_off);
@@ -1298,20 +1342,35 @@ impl App {
     /// The driver of the graphics card had to be started again. Whether that was our doing nobody can tell, so whatever goes on
     /// drawing there is switched off, and stays off until the user wants it back.
     fn card_lost(&mut self) {
-        if self.st.cfg.look.live || self.st.cfg.look.frame {
+        let frost = self.screens.iter().any(|s| s.frost());
+        if self.st.cfg.look.live && !frost || self.st.cfg.look.frame {
             crate::pace::note("glass.log", "moving glass is switched off, because the graphics driver was started again");
-            self.set(|c| (c.look.live, c.look.frame) = (false, false));
+            self.set(|c| (c.look.live, c.look.frame) = (c.look.live && frost, false));
         }
+    }
+    /// The desktop has slowed to a crawl while something of ours was moving. First everything rests that we draw ourselves, for a
+    /// while. If that was not enough, and nobody else keeps the card busy, the glass does without the blur of Windows until the next start.
+    fn strained(&mut self, ours: bool) {
+        if self.run.trial {
+            return self.quit();
+        }
+        if self.waiting(Tick::Rested) && ours {
+            self.plain = true;
+            self.restyle();
+        }
+        self.rests = (self.rests + 1).min(6);
+        self.later(Tick::Rested, 30_000 << self.rests);
+        self.frame();
     }
     /// Glass around the window in use, where that is wanted.
     fn frame(&mut self) {
         let look = &self.st.cfg.look;
-        if !look.frame || self.solid() || self.run.hands_off {
+        if !look.frame || !self.visible || self.solid() || self.run.hands_off || self.waiting(Tick::Rested) {
             self.frame = None;
             return;
         }
-        let pals = [false, true].map(|dark| if dark == self.st.pal.dark { self.st.pal } else { Palette::new(dark, self.st.tone, look.shade) });
-        let style = crate::frame::Style { pals, dark: self.st.pal.dark, adapt: look.adapt, blur: 2.0 + 30.0 * look.blur };
+        let pals = [false, true].map(|dark| Palette::new(dark, self.st.tone, look.shade));
+        let style = crate::frame::Style { pals, dark: self.st.pal.dark, adapt: look.adapt, cut: look.frame_edge.cut() };
         match &self.frame {
             Some(f) => f.style(style),
             None => self.frame = crate::frame::Frame::start(style, &self.link),
@@ -1319,7 +1378,7 @@ impl App {
     }
     /// Without transparency in Windows there is nothing to blur.
     fn solid(&self) -> bool {
-        !self.st.look.transparency || self.st.cfg.look.glass == Glass::Solid
+        !self.st.look.transparency || self.st.cfg.look.glass == Glass::Solid || self.plain
     }
     fn wallpaper_glass(&self) -> bool {
         self.st.cfg.look.glass == Glass::Wallpaper
@@ -1327,8 +1386,12 @@ impl App {
     pub fn restyle(&mut self) {
         let solid = self.solid();
         let use_wall = self.wallpaper_glass();
+        // By then it is known whether Windows can blur what is behind.
+        self.after(Tick::Frost, 1500);
         for s in &mut self.screens {
-            let _ = s.restyle(&self.st, self.motion, solid, use_wall, self.sharp.get(&s.m.id));
+            if let Err(e) = s.restyle(&self.st, self.motion, solid, use_wall, self.sharp.get(&s.m.id)) {
+                crate::pace::note("glass.log", &format!("the glass could not be made anew: {e}"));
+            }
         }
         self.dirty = topic::ALL;
     }
@@ -2254,7 +2317,7 @@ impl App {
         self.after(Tick::Save, 400);
         // Someone is trying out sliders: this has to be quick.
         let mut look = was.clone();
-        (look.look.blur, look.look.shade) = (now.look.blur, now.look.shade);
+        (look.look.blur, look.look.shade, look.look.edge, look.look.frame_edge) = (now.look.blur, now.look.shade, now.look.edge, now.look.frame_edge);
         if look == now {
             self.look();
             for s in &mut self.screens {
@@ -2263,9 +2326,9 @@ impl App {
             self.dirty |= topic::VIEW;
             return;
         }
-        // These two have nothing to do with how the glass looks that is there already.
+        // This one has nothing to do with how the glass looks that is there already.
         let mut look = was.look.clone();
-        (look.live, look.frame) = (now.look.live, now.look.frame);
+        look.frame = now.look.frame;
         if was.look != now.look {
             self.frame();
             self.stir();
@@ -2275,6 +2338,8 @@ impl App {
             crate::diag::set(now.general.diagnose && !self.run.hands_off);
         }
         if look != now.look || was.general.language != now.general.language {
+            // Whoever changes something wants to see it.
+            self.plain = false;
             if was.look.font != now.look.font {
                 self.gfx.shared.set_family(&now.look.font);
             }

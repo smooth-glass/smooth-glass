@@ -8,7 +8,7 @@ use smooth_core::ics::{self, Event};
 use smooth_core::removal::Remove;
 use smooth_core::stash::{is_shot, Picture, StashKind};
 use smooth_core::usage::{self, Plan};
-use smooth_core::{optics, Rect};
+use smooth_core::{optics, rect, Rect};
 use smooth_platform as os;
 use smooth_platform::image::Pixels;
 use smooth_platform::util::{data_dir, hwnd, thread, to_local};
@@ -23,6 +23,8 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 /// Everything that arrives from other threads.
 pub enum Msg {
+    /// The desktop has slowed to a crawl (`fuse`), as far as one can tell because of us.
+    Strained(bool),
     Key(os::keys::Key),
     Track(Option<os::media::Track>),
     Players(Vec<os::media::Player>),
@@ -37,6 +39,10 @@ pub enum Msg {
     Windows(os::wins::Change),
     Stats(os::stats::Stats, Option<Vec<os::stats::Process>>),
     Copied(Copied),
+    /// Something has changed behind the glass on this screen, though no window has moved: behind the bar, and behind anything else.
+    Changed(isize, bool, bool),
+    /// The same at once and as a small picture of all that lies behind one piece of glass, and where on the screen that is.
+    Glimpse(isize, crate::overlay::Slot, Rect, Pixels),
     /// The pointer moves with something dragged out of the stash.
     Dragged,
     /// It has been let go; `true` when somebody took it.
@@ -70,9 +76,7 @@ pub enum Msg {
     Edge(u64, Pixels),
     Behind(isize, Seen),
     /// What is behind the bar of a screen can be shown as it moves, or no longer.
-    Live(isize, crate::live::Part, crate::live::State),
-    /// A small picture of what is behind that glass now.
-    Sampled(isize, crate::live::Part, Scenery),
+    Live(isize, crate::overlay::Slot, crate::live::State),
     /// Windows had to start the driver of the graphics card again while we were drawing on it.
     CardLost,
     /// Scenes, by their numbers, that have been blurred anew.
@@ -543,32 +547,43 @@ pub struct Lens {
     /// The theme, and whether glass may differ from it where the other one is easier to read.
     pub dark: bool,
     pub adapt: bool,
+    /// Windows blurs it, far and in colours of its own. These pictures are then only for finding out which colours suit it.
+    pub frost: bool,
 }
 impl Lens {
     /// Blurred, a picture needs only a quarter of the pixels each way.
     const LESS: f32 = 4.0;
     pub fn new(st: &crate::state::State, scale: f32) -> Lens {
         let look = &st.cfg.look;
-        let pals = [false, true].map(|dark| if dark == st.pal.dark { st.pal } else { Palette::new(dark, st.tone, look.shade) });
-        Lens { blur: (2.0 + 30.0 * look.blur) * scale, pals, dark: st.pal.dark, adapt: look.adapt }
+        let pals = [false, true].map(|dark| if dark == st.pal.dark { st.pal } else { Palette { cut: st.pal.cut, ..Palette::new(dark, st.tone, look.shade) } });
+        Lens { blur: Self::sigma(look.blur, scale), pals, dark: st.pal.dark, adapt: look.adapt, frost: false }
+    }
+    fn sigma(blur: f32, scale: f32) -> f32 {
+        (2.0 + 30.0 * blur) * scale
+    }
+    /// For glass that shows what Windows blurs.
+    pub fn frosted(self, scale: f32) -> Lens {
+        Lens { blur: Self::sigma(1.0, scale), frost: true, ..self }
     }
     pub fn theme(&self) -> Palette {
         self.pals[self.dark as usize]
     }
     pub fn scenery(&self, px: Arc<Pixels>, at: Rect) -> Scenery {
         let mut p = px.shrink((at.w / Self::LESS).ceil() as u32, (at.h / Self::LESS).ceil() as u32);
-        let full = (self.blur / Self::LESS).round().max(1.0) as usize;
+        let full = (self.blur * p.w as f32 / at.w).round().max(1.0) as usize;
         let less = |part: f32| {
             let mut p = p.clone();
             p.blur((full as f32 / part).round().max(1.0) as usize);
             Arc::new(p)
         };
         // Made smaller it is a little soft already. From there each is as many times as soft as the one before.
-        let steps = [Arc::new(p.clone()), less(6.0), less(2.4)];
+        let sharp = Arc::new(p.clone());
+        let steps = if self.frost { [sharp.clone(), sharp.clone(), sharp] } else { [sharp, less(6.0), less(2.4)] };
         p.blur(full);
         let soft = self.pals.map(|pal| {
             let bgra = p.bgra.as_chunks::<4>().0.iter().flat_map(|q| {
-                let c = optics::seen([q[0], q[1], q[2]].map(|v| v as f32 / 255.0), &pal).map(|v| (v * 255.0).round() as u8);
+                let q = [q[0], q[1], q[2]].map(|v| v as f32 / 255.0);
+                let c = if self.frost { optics::frosted(q, pal.dark) } else { optics::seen(q, &pal) }.map(|v| (v * 255.0).round() as u8);
                 [c[0], c[1], c[2], 255]
             });
             Arc::new(Pixels { w: p.w, h: p.h, bgra: bgra.collect() })
@@ -635,6 +650,8 @@ pub struct Ask {
     pub quick: bool,
     pub pal: Palette,
     pub behind: Scenery,
+    /// For glass that shows what Windows blurs: see `optics::ring`.
+    pub frost: bool,
 }
 pub fn picture(p: &Pixels, at: Rect) -> optics::Behind<'_> {
     optics::Behind { w: p.w, h: p.h, bgra: &p.bgra, at }
@@ -648,6 +665,9 @@ pub fn edge(link: &Link, a: Ask) {
 }
 impl Ask {
     pub fn paint(&self) -> Pixels {
+        if self.frost {
+            return self.ring();
+        }
         let a = self;
         let b = &a.behind;
         let k = if a.quick { 0.5 } else { 1.0 };
@@ -662,6 +682,33 @@ impl Ask {
         );
         Pixels { w: glass.w.round() as u32, h: glass.h.round() as u32, bgra }
     }
+    fn ring(&self) -> Pixels {
+        let k = if self.quick { 0.5 } else { 1.0 };
+        let (all, of) = (&self.behind.px, self.behind.at);
+        // Only the part around the glass, which may be a small one of the whole desktop.
+        let (sx, sy) = (all.w as f32 / of.w, all.h as f32 / of.h);
+        let blurs = self.pal.cut.blurs(self.scale);
+        let more = -(self.pal.cut.wide * self.scale + blurs[1] * 2.9);
+        let near = self.glass.inset(more, more).offset(-of.x, -of.y);
+        let to = |v: f32, max: u32| v.clamp(0.0, max as f32 - 1.0) as u32;
+        let (x0, y0) = (to(near.x * sx, all.w), to(near.y * sy, all.h));
+        let (x1, y1) = (to((near.right() * sx).ceil(), all.w) + 1, to((near.bottom() * sy).ceil(), all.h) + 1);
+        let (x1, y1) = (x1.max(x0 + 1), y1.max(y0 + 1));
+        let row = |y: u32| ((y * all.w + x0) * 4) as usize..((y * all.w + x1) * 4) as usize;
+        let sharp = Pixels { w: x1 - x0, h: y1 - y0, bgra: (y0..y1).flat_map(|y| all.bgra[row(y)].iter().copied()).collect() };
+        let at = rect(of.x + x0 as f32 / sx, of.y + y0 as f32 / sy, sharp.w as f32 / sx, sharp.h as f32 / sy);
+        let small = sharp.shrink((at.w / Lens::LESS).ceil() as u32, (at.h / Lens::LESS).ceil() as u32);
+        let soft = blurs.map(|px| {
+            // Three passes of a box this wide are nearly a Gaussian of that width.
+            let sigma = px * small.w as f32 / at.w;
+            let mut p = small.clone();
+            p.blur((((4.0 * sigma * sigma + 1.0).sqrt() - 1.0) / 2.0).round().max(1.0) as usize);
+            p
+        });
+        let glass = self.glass.scale(k);
+        let bgra = optics::ring(glass, self.radius * k, self.scale * k, &[&sharp, &soft[0], &soft[1]].map(|p| picture(p, at.scale(k))), &self.pal);
+        Pixels { w: glass.w.round() as u32, h: glass.h.round() as u32, bgra }
+    }
 }
 /// A place on a screen to look at without our own windows.
 pub struct Look {
@@ -672,13 +719,67 @@ pub struct Look {
     pub at: Rect,
     pub lens: Lens,
     pub last: Option<Scenery>,
+    /// Look only at what lies beside these places, where our glass is, and leave the windows alone.
+    pub beside: Option<Vec<Rect>>,
+}
+/// Put what is nearest beside it into every place of a picture that nothing is known about. `false` where nothing is known at all.
+/// `of`: the part of the screen the picture shows.
+fn fill(p: &mut Pixels, of: Rect, holes: &[Rect]) -> bool {
+    let (w, h) = (p.w as usize, p.h as usize);
+    let (kx, ky) = (of.w / w as f32, of.h / h as f32);
+    const FAR: u32 = u32::MAX / 2;
+    // How far away the nearest known point is, and which.
+    let mut near: Vec<(u32, u32)> = (0..w * h).map(|i| (0, i as u32)).collect();
+    for r in holes {
+        let to = |v: f32, max: usize| v.clamp(0.0, max as f32) as usize;
+        for y in to((r.y - of.y) / ky, h)..to(((r.bottom() - of.y) / ky).ceil(), h) {
+            for x in to((r.x - of.x) / kx, w)..to(((r.right() - of.x) / kx).ceil(), w) {
+                near[y * w + x].0 = FAR;
+            }
+        }
+    }
+    if near.iter().all(|n| n.0 == FAR) {
+        return false;
+    }
+    let step = |near: &mut Vec<(u32, u32)>, i: usize, from: usize| {
+        if near[from].0 + 1 < near[i].0 {
+            near[i] = (near[from].0 + 1, near[from].1);
+        }
+    };
+    for i in 0..w * h {
+        if i % w > 0 {
+            step(&mut near, i, i - 1);
+        }
+        if i >= w {
+            step(&mut near, i, i - w);
+        }
+    }
+    for i in (0..w * h).rev() {
+        if i % w + 1 < w {
+            step(&mut near, i, i + 1);
+        }
+        if i + w < w * h {
+            step(&mut near, i, i + w);
+        }
+    }
+    for (i, n) in near.iter().enumerate().filter(|(_, n)| n.0 > 0) {
+        let q = n.1 as usize * 4;
+        p.bgra.copy_within(q..q + 4, i * 4);
+    }
+    true
 }
 pub fn behind(link: &Link, l: Look) {
     let link = link.clone();
     thread("behind", move || {
-        let p = crate::win::without(l.ours, (l.origin.0 + l.at.x as i32, l.origin.1 + l.at.y as i32, l.at.w as i32, l.at.h as i32));
-        // As with the desktop picture, half the size will do.
-        let p = p.map(|p| p.shrink(p.w / 2, p.h / 2));
+        let (x, y, w, h) = (l.origin.0 + l.at.x as i32, l.origin.1 + l.at.y as i32, l.at.w as i32, l.at.h as i32);
+        // As with the desktop picture, half the size will do. To judge the light much less is enough.
+        let p = match &l.beside {
+            None => crate::win::without(l.ours, (x, y, w, h)).map(|p| p.shrink(p.w / 2, p.h / 2)),
+            Some(own) => {
+                let p = smooth_platform::image::screen(x, y, w, h).map(|p| p.shrink(p.w / 8, p.h / 8));
+                p.and_then(|mut p| fill(&mut p, l.at, own).then_some(p))
+            }
+        };
         let seen = match p {
             None => Seen::Nothing,
             Some(p) if l.last.is_some_and(|b| b.at == l.at && b.px.bgra == p.bgra) => Seen::Same,
@@ -725,8 +826,23 @@ pub fn choose_icon(link: &Link, id: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use smooth_core::rect;
+    /// Our own glass is in the way. What lies beside it has to stand in for what is behind.
+    #[test]
+    fn a_hole_takes_on_what_is_beside_it() {
+        let row = |y: u32| (0..16u32).flat_map(move |x| if y < 4 && x < 8 { [200, 200, 200, 255] } else { [10, 10, 10, 255] });
+        let mut p = Pixels { w: 16, h: 8, bgra: (0..8).flat_map(row).collect() };
+        let was = p.bgra.clone();
+        // The picture shows 32 by 16 pixels of the screen, from 100, 50.
+        let of = rect(100.0, 50.0, 32.0, 16.0);
+        assert!(fill(&mut p, of, &[rect(104.0, 54.0, 4.0, 4.0)]));
+        assert_eq!(p.bgra, was, "the same light on all sides");
+        assert!(fill(&mut p, of, &[rect(100.0, 50.0, 32.0, 10.0)]));
+        assert!(p.bgra.as_chunks::<4>().0.iter().all(|q| *q == [10, 10, 10, 255]));
+        assert!(!fill(&mut p, of, &[rect(0.0, 0.0, 500.0, 500.0)]), "nothing is known");
+    }
     fn lens(dark: bool) -> Lens {
-        Lens { blur: 17.0, pals: [false, true].map(|d| Palette::new(d, smooth_core::color::rgb(0x7aa2f7), 0.0)), dark, adapt: true }
+        Lens { blur: 17.0, pals: [false, true].map(|d| Palette::new(d, smooth_core::color::rgb(0x7aa2f7), 0.0)), dark, adapt: true, frost: false }
     }
     #[test]
     fn glass_takes_the_colours_that_can_be_read_where_it_is() {

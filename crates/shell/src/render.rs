@@ -399,7 +399,7 @@ fn agent(title: &str, phase: Phase) -> Agent {
     Agent { id: title.into(), title: title.into(), project: "Notes".into(), run: String::new(), phase }
 }
 
-fn glass(p: &mut Painter, pal: &Palette, r: Rect, radius: f32, k: f32, behind: Option<&Scenery>) {
+fn glass(p: &mut Painter, pal: &Palette, r: Rect, radius: f32, k: f32, behind: Option<&Scenery>, frost: bool) {
     for i in (1..=14).rev() {
         let g = i as f32 * 1.6;
         p.fill(rect(r.x - g, r.y - g + 5.0, r.w + 2.0 * g, r.h + 2.0 * g), radius + g, Color::BLACK.alpha(0.006));
@@ -421,9 +421,9 @@ fn glass(p: &mut Painter, pal: &Palette, r: Rect, radius: f32, k: f32, behind: O
     }
     p.fill_gradient(r, radius, &pal.body(), false);
     if let Some(b) = behind {
-        let a = crate::jobs::Ask { number: 0, glass: at, radius: radius * k, scale: k, quick: false, pal: *pal, behind: b.clone() };
+        let a = crate::jobs::Ask { number: 0, glass: at, radius: radius * k, scale: k, quick: false, pal: *pal, behind: b.clone(), frost };
         let q = a.paint();
-        p.image(&Bitmap::new(q.w, q.h, q.bgra), r, 0.0, 1.0);
+        p.image(&Bitmap::new(q.w, q.h, q.bgra), r, if frost { radius.min(r.h / 2.0) } else { 0.0 }, 1.0);
     }
     for (from, width, k) in BEVEL {
         p.stroke_light(r.inset(from, from), radius.min(r.h / 2.0) - from, width, &pal.light(k));
@@ -489,6 +489,8 @@ fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32, picture: Option<&
     };
     let (pw, ph) = ((w * scale) as u32, (h * scale) as u32);
     let lens = crate::jobs::Lens::new(st, scale);
+    // As it is on a screen: there Windows blurs.
+    let lens = if st.cfg.look.live { lens.frosted(scale) } else { lens };
     let behind = picture.map(|i| lens.scenery(Arc::new(os::wallpaper::crop(i, pw, ph)), rect(0.0, 0.0, pw as f32, ph as f32)));
     let desktop = behind.as_ref().map(|b| Bitmap::new(b.px.w, b.px.h, b.px.bgra.clone()));
     let px = gfx.offscreen(pw, ph, scale, |p| {
@@ -504,14 +506,14 @@ fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32, picture: Option<&
                     let r = r.offset(0.0, h - ctx.h);
                     let what = What::Island(i);
                     let pal = suit(r);
-                    glass(p, &pal, r, views::radius(&what, r.h), scale, behind.as_ref());
+                    glass(p, &pal, r, views::radius(&what, r.h), scale, behind.as_ref(), lens.frost);
                     view(p, st, &pal, ctx, &what, r);
                 }
             }
             Some(x) => {
                 let r = rect(40.0, 40.0, w - 80.0, h - 80.0);
                 let pal = suit(r);
-                glass(p, &pal, r, views::radius(x, r.h), scale, behind.as_ref());
+                glass(p, &pal, r, views::radius(x, r.h), scale, behind.as_ref(), lens.frost);
                 view(p, st, &pal, ctx, x, r);
             }
         }
@@ -552,7 +554,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         }
         st.wallpaper = Some(Bitmap::new(p.w, p.h, p.bgra));
     }
-    st.pal = Palette::new(dark, st.accent, st.cfg.look.shade);
+    st.pal = Palette { cut: st.cfg.look.edge.cut(), ..Palette::new(dark, st.accent, st.cfg.look.shade) };
     st.tone = st.accent;
     let app = |id: &str, name: &str, t: &str| os::apps::App { id: id.into(), name: name.into(), target: t.into(), ..Default::default() };
     st.apps = vec![
