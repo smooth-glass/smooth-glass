@@ -25,6 +25,8 @@ Sustituye la barra de tareas, el menú Inicio, Alt+Tab y los ajustes rápidos. E
 - **Luz nocturna con un clic**, modo de diagnóstico y textos en español de España.
 - **Independiente.** Sus ajustes, sus actualizaciones y su instalación van aparte de los de Smooth.
 
+![Los ajustes de Apariencia: difuminado, tinte y lo que está en pruebas](docs/images/appearance-es.jpg)
+
 ## Antes de instalarlo
 
 - **El archivo no está firmado.** Windows puede avisar al abrirlo y algún antivirus puede desconfiar. Cada versión lleva un `SHA256SUMS.txt` para

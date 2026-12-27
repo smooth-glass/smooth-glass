@@ -30,6 +30,8 @@ engine, no background service, no account.
 - **Night light with one click**, a **diagnostics mode**, and the Spanish of Spain written anew.
 - **On its own.** Its settings, its updates, its shortcut and its entry in *Installed apps* are separate from those of Smooth.
 
+![Settings: the blur, the tint and what is on trial](docs/images/appearance.jpg)
+
 ## What it does
 
 Nearly all of this is the work of the authors of Smooth. What is different here is above.
